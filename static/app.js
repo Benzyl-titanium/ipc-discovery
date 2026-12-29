@@ -99,7 +99,6 @@
     tabCountOnline: document.getElementById('tab-count-online'),
 
     searchInput: document.getElementById('search-input'),
-    showDetailsToggle: document.getElementById('show-details-toggle'),
     exportCsvBtn: document.getElementById('export-csv-btn'),
     exportJsonBtn: document.getElementById('export-json-btn'),
     deviceTable: document.getElementById('device-table'),
@@ -568,19 +567,6 @@
     return '';
   }
 
-  function renderServiceCell(device) {
-    const adminUrl = normalizeAdminUrl(device);
-    if (adminUrl) {
-      return el('a', {
-        href: adminUrl,
-        target: '_blank',
-        rel: 'noreferrer noopener',
-        className: 'service-link mono'
-      }, adminUrl);
-    }
-    return document.createTextNode('-');
-  }
-
   function renderTable() {
     els.deviceTbody.textContent = '';
     const filtered = state.devices.filter(matchesFilterAndSearch);
@@ -610,23 +596,26 @@
             ? el('span', { className: 'badge badge-netdev' }, '网络设备')
             : el('span', { className: 'badge badge-candidate' }, '二层候选'));
 
+      const detailCell = device.classification === 'camera'
+        ? el('button', {
+            type: 'button',
+            className: 'btn-detail',
+            onclick: function () { openDeviceModal(device); }
+          }, '查看')
+        : el('span', { className: 'muted-dash' }, '-');
+
       const tr = el('tr', null, [
         el('td', { className: 'mono', style: 'font-weight: 600' }, display(device.ip)),
         el('td', { className: 'mono' }, display(device.mac)),
         el('td', null, presenceBadge),
-        el('td', { className: 'col-detail' }, classBadge),
+        el('td', null, classBadge),
         el('td', { title: formatTimestamp(device.last_seen_ms) }, device.last_seen_ms ? formatAge(device.age_ms) : '-'),
         el('td', null, renderProtocolTags(device.protocols)),
         el('td', null, renderManufacturerCell(device)),
         el('td', null, renderModelNameCell(device)),
         el('td', { className: 'mono' }, display(device.serial)),
-        el('td', { className: 'col-detail mono' }, display(device.firmware)),
-        el('td', { className: 'col-detail' }, renderServiceCell(device)),
-        el('td', null, el('button', {
-          type: 'button',
-          className: 'btn-detail',
-          onclick: function () { openDeviceModal(device); }
-        }, '查看'))
+        el('td', { className: 'mono' }, display(device.firmware)),
+        el('td', null, detailCell)
       ]);
       els.deviceTbody.appendChild(tr);
     });
@@ -1078,10 +1067,6 @@
       renderTable();
     });
 
-    els.showDetailsToggle.addEventListener('change', function () {
-      els.deviceTable.classList.toggle('hide-details', !els.showDetailsToggle.checked);
-    });
-
     els.exportCsvBtn.addEventListener('click', exportCsv);
     els.exportJsonBtn.addEventListener('click', exportJson);
 
@@ -1123,7 +1108,6 @@
   }
 
   async function init() {
-    els.deviceTable.classList.toggle('hide-details', !els.showDetailsToggle.checked);
     bindEvents();
     await loadInterfaces();
     try {

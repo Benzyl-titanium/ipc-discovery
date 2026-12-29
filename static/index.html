@@ -178,9 +178,6 @@
 
         <div class="toolbar-right">
           <input type="search" id="search-input" class="form-input search-input" placeholder="搜索 IP / MAC / 厂商 / 型号 / 序列号...">
-          <label class="checkbox-label detail-toggle">
-            <input type="checkbox" id="show-details-toggle"> 显示扩展列
-          </label>
           <button id="export-csv-btn" class="btn btn-outline btn-sm" type="button">导出 CSV</button>
           <button id="export-json-btn" class="btn btn-outline btn-sm" type="button">导出 JSON</button>
         </div>
@@ -198,20 +195,19 @@
       </div>
 
       <div class="table-wrapper">
-        <table class="device-table hide-details" id="device-table">
+        <table class="device-table" id="device-table">
           <thead>
             <tr>
               <th>IP 地址</th>
               <th>MAC 地址</th>
               <th>状态</th>
-              <th class="col-detail">分类</th>
+              <th>分类</th>
               <th>最后发现</th>
               <th>发现来源</th>
               <th>制造商</th>
               <th>型号 / 名称</th>
               <th>序列号</th>
-              <th class="col-detail">固件版本</th>
-              <th class="col-detail">管理入口</th>
+              <th>固件版本</th>
               <th>详情</th>
             </tr>
           </thead>
