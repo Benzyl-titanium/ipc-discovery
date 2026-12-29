@@ -1304,10 +1304,43 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
     ipc_close_sock(probe_fd);
 
     http_resp_t r;
-    bool got_isapi = http_raw_request(ip, port, "GET", "/ISAPI/System/status", NULL, NULL, 850, &r);
+    bool got_isapi = http_raw_request(ip, port, "GET", "/ISAPI/System/status", NULL, NULL, 950, &r);
     bool is_hik = false;
     char saved_srv[160] = "", saved_auth[256] = "";
     if (got_isapi) {
+        /* Fast-path: TP-Link / Mercury / FAST Web-Managed Switches (e.g. TL-SG2008D)
+         * return their login HTML containing logonInfo + g_product for any path. */
+        if (r.body && ipc_strcasestr(r.body, "logoninfo") &&
+            (ipc_strcasestr(r.body, "g_product") || strstr(r.body, "普联技术") ||
+             strstr(r.body, "美科星") || strstr(r.body, "迅捷") ||
+             ipc_strcasestr(r.body, "tp-link"))) {
+            const char *vendor = "TP-Link";
+            const char *def_model = "TP-Link 网管交换机";
+            if (strstr(r.body, "g_product = 0") || strstr(r.body, "g_product=0")) {
+                vendor = "Mercury";
+                def_model = "Mercury 网管交换机";
+            } else if (strstr(r.body, "g_product = 1") || strstr(r.body, "g_product=1")) {
+                vendor = "FAST";
+                def_model = "FAST 网管交换机";
+            }
+            ipc_device_t *dev = ipc_device_new("tplink-switch-http", ip, now_ms);
+            if (dev) {
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->manufacturer, vendor, sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                char title[129] = "";
+                if (extract_html_title(r.body, title, sizeof(title))) {
+                    ipc_strlcpy(dev->model, title, sizeof(dev->model));
+                } else {
+                    ipc_strlcpy(dev->model, def_model, sizeof(dev->model));
+                }
+                dev->http_port = port;
+                dev->http_probed = true;
+                ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+            }
+            http_resp_free(&r);
+            return dev;
+        }
         ipc_strlcpy(saved_srv, r.server, sizeof(saved_srv));
         ipc_strlcpy(saved_auth, r.www_auth, sizeof(saved_auth));
         bool srv_hik = ipc_strcasestr(r.server, "hikvision") || ipc_strcasestr(r.server, "dnvrs-webs") ||
