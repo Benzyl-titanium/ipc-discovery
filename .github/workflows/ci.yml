@@ -24,6 +24,10 @@ jobs:
           ./ipc-discovery-web --version
           ./ipc-discovery-web --list-interfaces --json
 
+      - name: Run C unit & malformed-packet tests (ASan/UBSan)
+        run: |
+          make test-asan
+
       - name: Build & run ASan/UBSan live HTTP smoke test
         run: |
           gcc -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 -Isrc \
@@ -31,28 +35,35 @@ jobs:
             -lpthread -o /tmp/ipc-discovery-web-asan
 
           python3 - <<'PY'
-          import http.client, json, signal, subprocess, time
+          import base64, http.client, json, signal, subprocess, time
 
           port = 18088
+          auth_hdr = "Basic " + base64.b64encode(b"ciuser:cipass").decode()
           proc = subprocess.Popen(
               ["/tmp/ipc-discovery-web-asan", "--host", "127.0.0.1", "--port", str(port),
-               "--static-dir", "static", "--scan-wait", "1"],
+               "--auth", "ciuser:cipass", "--scan-wait", "1"],
               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
           )
           try:
               for _ in range(40):
                   try:
                       c = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
-                      c.request("GET", "/api/health")
+                      c.request("GET", "/api/health", headers={"Authorization": auth_hdr})
                       r = c.getresponse(); r.read(); c.close()
                       if r.status == 200:
                           break
                   except Exception:
                       time.sleep(0.1)
 
-              def req(method, path, body=None):
+              def req(method, path, body=None, auth=True, origin=None):
                   c = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
-                  hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                  hdrs = {}
+                  if body is not None:
+                      hdrs["Content-Type"] = "application/json"
+                  if auth:
+                      hdrs["Authorization"] = auth_hdr
+                  if origin is not None:
+                      hdrs["Origin"] = origin
                   data = json.dumps(body).encode() if body is not None else None
                   c.request(method, path, body=data, headers=hdrs)
                   r = c.getresponse()
@@ -60,16 +71,22 @@ jobs:
                   c.close()
                   return r.status, raw
 
+              # Auth & CSRF checks
+              st, _ = req("GET", "/api/health", auth=False); assert st == 401
               st, raw = req("GET", "/api/health"); assert st == 200 and json.loads(raw)["ok"]
+              st, _ = req("POST", "/api/scan/cancel", {}, origin="http://evil.example"); assert st == 403
+              st, raw = req("POST", "/api/scan/cancel", {}, origin=f"http://127.0.0.1:{port}"); assert st == 200
+              # Embedded static UI & path traversal checks
+              st, raw = req("GET", "/"); assert st == 200 and b"IPC" in raw
+              st, _ = req("GET", "/../Makefile"); assert st == 403
+              # API checks
               st, raw = req("GET", "/api/interfaces"); assert st == 200 and json.loads(raw)["ok"]
               st, raw = req("GET", "/api/config"); assert st == 200 and json.loads(raw)["ok"]
               st, raw = req("GET", "/api/status"); assert st == 200 and json.loads(raw)["ok"]
-              st, raw = req("GET", "/"); assert st == 200 and b"IPC" in raw
-              st, raw = req("GET", "/../Makefile"); assert st == 403
               st, raw = req("POST", "/api/l3-scan", {"subnet": ""}); assert st == 400
               st, raw = req("POST", "/api/service/stop", {}); assert st == 200
               st, raw = req("POST", "/api/service/start", {}); assert st == 200
-              print("ASan/UBSan smoke test passed!")
+              print("ASan/UBSan smoke test (auth + CSRF + embedded UI + cancel) passed!")
           finally:
               proc.send_signal(signal.SIGTERM)
               out, err = proc.communicate(timeout=10)

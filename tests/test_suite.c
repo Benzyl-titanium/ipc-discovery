@@ -1,0 +1,410 @@
+/* SPDX-License-Identifier: MIT
+ * Comprehensive unit & malformed-packet regression test suite for ipc-discovery-c.
+ */
+#define _GNU_SOURCE
+#include "ipc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define EXPECT(cond, msg) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); } \
+} while (0)
+
+static void expect_streq_fn(const char *a, const char *b, const char *msg, const char *file, int line)
+{
+    const char *sa = a ? a : "";
+    const char *sb = b ? b : "";
+    if (strcmp(sa, sb) == 0) {
+        g_pass++;
+    } else {
+        g_fail++;
+        fprintf(stderr, "[FAIL] %s:%d: %s (got '%s', want '%s')\n", file, line, msg, sa, sb);
+    }
+}
+
+#define EXPECT_STREQ(a, b, msg) expect_streq_fn((a), (b), (msg), __FILE__, __LINE__)
+
+static void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
+static void wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF); p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFF); }
+
+static void test_util_and_json(void)
+{
+    char mac[18];
+    EXPECT(ipc_normalize_mac("AA-BB-CC-DD-EE-FF", mac), "normalize dash MAC");
+    EXPECT_STREQ(mac, "aa:bb:cc:dd:ee:ff", "dash MAC lowercase");
+    EXPECT(ipc_normalize_mac("849A409C490A", mac), "normalize raw hex MAC");
+    EXPECT_STREQ(mac, "84:9a:40:9c:49:0a", "raw hex MAC");
+    EXPECT(!ipc_normalize_mac("not-a-mac", mac), "reject invalid MAC");
+
+    EXPECT(ipc_is_ipv4("192.168.1.100"), "valid IPv4");
+    EXPECT(!ipc_is_ipv4("999.1.1.1"), "invalid IPv4");
+    EXPECT(!ipc_is_ipv4("fe80::1"), "IPv6 rejected by is_ipv4");
+
+    char dec[64] = "HIKVISION%20DS-IPC-B12H%2FI";
+    ipc_percent_decode(dec);
+    EXPECT_STREQ(dec, "HIKVISION DS-IPC-B12H/I", "percent decode");
+
+    char host[64];
+    int port = 0;
+    EXPECT(ipc_extract_url_host("http://192.168.10.20:8080/onvif/device_service", host, sizeof(host), &port),
+           "extract URL host/port");
+    EXPECT_STREQ(host, "192.168.10.20", "URL host");
+    EXPECT(port == 8080, "URL port");
+
+    /* JSON parser normal + malformed + excessive depth */
+    const char *js = "{\"ok\":true,\"n\":42,\"arr\":[1,2,\"hi\"],\"esc\":\"a\\nb\\\"c\"}";
+    jval_t *v = json_parse(js, strlen(js));
+    EXPECT(v != NULL && v->type == J_OBJECT, "parse valid JSON");
+    bool present = false, ok = false;
+    EXPECT(jval_as_bool(jval_get(v, "ok"), false, &present) && present, "json bool");
+    EXPECT(jval_as_int(jval_get(v, "n"), 0, &ok) == 42 && ok, "json int");
+    EXPECT_STREQ(jval_str(jval_get(v, "esc"), ""), "a\nb\"c", "json escape");
+    json_free(v);
+
+    /* Deeply nested JSON (> MAX_JSON_DEPTH) must cleanly return NULL without stack overflow */
+    char deep[256];
+    memset(deep, '[', 100);
+    memset(deep + 100, ']', 100);
+    deep[200] = '\0';
+    jval_t *dv = json_parse(deep, 200);
+    EXPECT(dv == NULL, "reject excessive JSON nesting depth");
+    json_free(dv);
+
+    /* OUI database lookups */
+    oui_db_t db;
+    oui_db_init(&db, "/nonexistent/oui-test.txt");
+    EXPECT_STREQ(oui_db_lookup(&db, "84:9a:40:11:22:33"), "Hikvision", "OUI Hikvision");
+    EXPECT_STREQ(oui_db_lookup(&db, "e4:e6:6c:33:b2:29"), "Tiandy", "OUI Tiandy");
+    EXPECT_STREQ(oui_db_lookup(&db, "00:12:12:aa:bb:cc"), "Xiongmai", "OUI Xiongmai");
+    EXPECT_STREQ(oui_db_lookup(&db, "ac:cc:8e:01:02:03"), "Axis", "OUI Axis");
+    EXPECT_STREQ(oui_db_lookup(&db, "ec:71:db:01:02:03"), "Reolink", "OUI Reolink");
+    EXPECT_STREQ(oui_db_lookup(&db, "02:00:00:00:00:01"), "", "OUI unknown");
+    oui_db_free(&db);
+}
+
+static void test_onvif_and_uniview(void)
+{
+    /* Include bare scope without '/' ("onvif://www.onvif.org/mac") to guard against .rodata SIGSEGV! */
+    const char *xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://www.w3.org/2003/05/soap-envelope\""
+        " xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\""
+        " xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\">"
+        "<SOAP-ENV:Header>"
+        "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</wsa:Action>"
+        "<wsa:MessageID>urn:uuid:11111111-2222-3333-4444-555555555555</wsa:MessageID>"
+        "</SOAP-ENV:Header>"
+        "<SOAP-ENV:Body><d:ProbeMatches><d:ProbeMatch>"
+        "<wsa:EndpointReference><wsa:Address>urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</wsa:Address></wsa:EndpointReference>"
+        "<d:Types>dn:NetworkVideoTransmitter</d:Types>"
+        "<d:Scopes>onvif://www.onvif.org/hardware/TC-C130N%20PRO "
+        "onvif://www.onvif.org/name/Tiandy%20Cam "
+        "onvif://www.onvif.org/mac "
+        "onvif://www.onvif.org/MAC/e4:e6:6c:11:22:33 "
+        "onvif://www.onvif.org/firmware/V3.3.0</d:Scopes>"
+        "<d:XAddrs>http://10.0.0.50:8080/onvif/device_service</d:XAddrs>"
+        "<d:MetadataVersion>10</d:MetadataVersion>"
+        "</d:ProbeMatch></d:ProbeMatches></SOAP-ENV:Body></SOAP-ENV:Envelope>";
+
+    ipc_device_t *list[4] = {0};
+    size_t n = ipc_parse_udp_payload((const uint8_t *)xml, strlen(xml), "10.0.0.50", 1000, list, 4);
+    EXPECT(n == 1, "parse ONVIF ProbeMatch");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "10.0.0.50", "ONVIF IP");
+        EXPECT_STREQ(list[0]->mac, "e4:e6:6c:11:22:33", "ONVIF MAC");
+        EXPECT_STREQ(list[0]->model, "TC-C130N PRO", "ONVIF model decoded");
+        EXPECT_STREQ(list[0]->name, "Tiandy Cam", "ONVIF name decoded");
+        EXPECT_STREQ(list[0]->firmware, "V3.3.0", "ONVIF firmware");
+        EXPECT(list[0]->http_port == 8080, "ONVIF HTTP port");
+        EXPECT(list[0]->metadata_version == 10, "ONVIF metadata version");
+        EXPECT(sv_contains(&list[0]->protocols, "onvif-wsdiscovery"), "ONVIF protocol tag");
+        ipc_device_free(list[0]);
+    }
+
+    const char *unv =
+        "<Envelope><Header><Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/UniviewProbeMatches</Action></Header>"
+        "<Body><ProbeMatches><ProbeMatch>"
+        "<XAddrs>http://10.0.0.51/onvif/device_service</XAddrs>"
+        "<Scopes>onvif://www.onvif.org/hardware/IPC2122SR3</Scopes>"
+        "</ProbeMatch></ProbeMatches></Body></Envelope>";
+    n = ipc_parse_udp_payload((const uint8_t *)unv, strlen(unv), "10.0.0.51", 1000, list, 4);
+    EXPECT(n == 1, "parse Uniview ProbeMatch");
+    if (n == 1) {
+        EXPECT(sv_contains(&list[0]->protocols, "uniview-wsdiscovery"), "Uniview protocol tag");
+        EXPECT_STREQ(list[0]->model, "IPC2122SR3", "Uniview model");
+        ipc_device_free(list[0]);
+    }
+}
+
+static void test_sadp_dvrip_dhip_xiongmai(void)
+{
+    ipc_device_t *list[4] = {0};
+
+    /* 1. Hikvision SADP XML */
+    const char *sadp =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<ProbeMatch><Uuid>992E42E0-2A65-41C0-9513-0DA8B26891D9</Uuid>"
+        "<DeviceType>DS-2CD2043G2-I</DeviceType>"
+        "<DeviceDescription>DS-2CD2043G2-I</DeviceDescription>"
+        "<DeviceSN>DS-2CD2043G2-I20240101AAWR12345678</DeviceSN>"
+        "<MAC>84-9A-40-12-34-56</MAC>"
+        "<IPv4Address>10.10.1.20</IPv4Address>"
+        "<IPv4SubnetMask>255.255.255.0</IPv4SubnetMask>"
+        "<IPv4Gateway>10.10.1.1</IPv4Gateway>"
+        "<HttpPort>80</HttpPort><RtspPort>554</RtspPort><CommandPort>8000</CommandPort>"
+        "<SoftwareVersion>V5.7.12</SoftwareVersion>"
+        "<Activated>true</Activated><DHCP>false</DHCP></ProbeMatch>";
+    size_t n = ipc_parse_udp_payload((const uint8_t *)sadp, strlen(sadp), "10.10.1.20", 2000, list, 4);
+    EXPECT(n == 1, "parse Hikvision SADP");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "10.10.1.20", "SADP IP");
+        EXPECT_STREQ(list[0]->mac, "84:9a:40:12:34:56", "SADP MAC");
+        EXPECT_STREQ(list[0]->serial, "DS-2CD2043G2-I20240101AAWR12345678", "SADP SN");
+        EXPECT(list[0]->http_port == 80 && list[0]->rtsp_port == 554 && list[0]->command_port == 8000, "SADP ports");
+        EXPECT(list[0]->activated == 1 && list[0]->dhcp == 0, "SADP flags");
+        ipc_device_free(list[0]);
+    }
+
+    /* 2. Dahua DVRIP binary (0xb3 0x00) */
+    uint8_t dvrip[256];
+    memset(dvrip, 0, sizeof(dvrip));
+    dvrip[0] = 0xb3; dvrip[1] = 0x00;
+    uint8_t *fixed = dvrip + 32;
+    wr_le16(fixed + 0, 2); wr_le16(fixed + 2, 820); wr_le16(fixed + 4, 0); wr_le16(fixed + 6, 1);
+    fixed[24] = 10; fixed[25] = 20; fixed[26] = 30; fixed[27] = 40;
+    fixed[28] = 255; fixed[29] = 255; fixed[30] = 255; fixed[31] = 0;
+    fixed[32] = 10; fixed[33] = 20; fixed[34] = 30; fixed[35] = 1;
+    wr_le16(fixed + 62, 8080);
+    wr_le16(fixed + 66, 37777);
+    const char *tr = "3c:ef:8c:11:22:33IPC-HDW2431T\r\nName:FrontDoor\r\nSerialNo:DH123456\r\nRtspPort:554\r\n";
+    memcpy(dvrip + 120, tr, strlen(tr));
+    n = ipc_parse_udp_payload(dvrip, 120 + strlen(tr), "10.20.30.40", 3000, list, 4);
+    EXPECT(n == 1, "parse Dahua DVRIP");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "10.20.30.40", "DVRIP IP");
+        EXPECT_STREQ(list[0]->mac, "3c:ef:8c:11:22:33", "DVRIP MAC");
+        EXPECT_STREQ(list[0]->model, "IPC-HDW2431T", "DVRIP model");
+        EXPECT_STREQ(list[0]->name, "FrontDoor", "DVRIP name");
+        EXPECT_STREQ(list[0]->serial, "DH123456", "DVRIP serial");
+        EXPECT(list[0]->http_port == 8080 && list[0]->command_port == 37777 && list[0]->rtsp_port == 554, "DVRIP ports");
+        ipc_device_free(list[0]);
+    }
+
+    /* 3. Dahua DHIP JSON packet */
+    const char *dhip_json =
+        "{\"method\":\"client.notifyDevInfo\",\"mac\":\"3c:ef:8c:aa:bb:cc\",\"params\":{\"deviceInfo\":{"
+        "\"DeviceType\":\"IPC-HFW3849T1\",\"MachineName\":\"GateCam\",\"SerialNo\":\"8J012345\","
+        "\"Version\":\"2.840.0000000.18.R\",\"HttpPort\":80,\"RtspPort\":554,\"Port\":37777,"
+        "\"VideoInputChannels\":1,\"IPv4Address\":{\"IPAddress\":\"10.20.30.41\",\"SubnetMask\":\"255.255.255.0\","
+        "\"DefaultGateway\":\"10.20.30.1\",\"DhcpEnable\":true}}}}";
+    size_t dlen = strlen(dhip_json);
+    uint8_t dhip[512];
+    memset(dhip, 0, sizeof(dhip));
+    wr_le32(dhip + 0, DHIP_HEADER_SIZE);
+    memcpy(dhip + 4, "DHIP", 4);
+    wr_le32(dhip + 16, (uint32_t)dlen);
+    wr_le32(dhip + 24, (uint32_t)dlen);
+    wr_le32(dhip + 28, 0);
+    memcpy(dhip + DHIP_HEADER_SIZE, dhip_json, dlen);
+    n = ipc_parse_udp_payload(dhip, DHIP_HEADER_SIZE + dlen, "10.20.30.41", 4000, list, 4);
+    EXPECT(n == 1, "parse Dahua DHIP");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "10.20.30.41", "DHIP IP");
+        EXPECT_STREQ(list[0]->mac, "3c:ef:8c:aa:bb:cc", "DHIP MAC");
+        EXPECT_STREQ(list[0]->model, "IPC-HFW3849T1", "DHIP model");
+        EXPECT(list[0]->dhcp == 1 && list[0]->video_sources == 1, "DHIP flags");
+        ipc_device_free(list[0]);
+    }
+
+    /* 4. Xiongmai UDP/34569 binary + JSON (little-endian hex IP 0x4001A8C0 -> 192.168.1.64) */
+    const char *xm_json =
+        "{\"NetWork.NetCommon\":{\"HostIP\":\"0x4001A8C0\",\"Submask\":\"0x00FFFFFF\","
+        "\"GateWay\":\"0x0101A8C0\",\"MAC\":\"00:12:12:de:ad:be\",\"HostName\":\"XM-Cam\","
+        "\"DeviceModel\":\"IPC_530\",\"SN\":\"XM99887766\",\"HttpPort\":80,\"TCPPort\":34567,\"BuildDate\":\"2023-05-01\"}}";
+    size_t xlen = strlen(xm_json);
+    uint8_t xm[512];
+    memset(xm, 0, sizeof(xm));
+    xm[0] = 0xff;
+    wr_le16(xm + 14, 1531);
+    wr_le32(xm + 16, (uint32_t)xlen);
+    memcpy(xm + 20, xm_json, xlen);
+    n = ipc_parse_udp_payload(xm, 20 + xlen, "192.168.1.64", 5000, list, 4);
+    EXPECT(n == 1, "parse Xiongmai UDP/34569");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "192.168.1.64", "Xiongmai hex IP decoded");
+        EXPECT_STREQ(list[0]->subnet_mask, "255.255.255.0", "Xiongmai hex mask decoded");
+        EXPECT_STREQ(list[0]->gateway, "192.168.1.1", "Xiongmai hex gateway decoded");
+        EXPECT_STREQ(list[0]->mac, "00:12:12:de:ad:be", "Xiongmai MAC");
+        EXPECT_STREQ(list[0]->manufacturer, "Xiongmai", "Xiongmai manufacturer");
+        EXPECT(list[0]->command_port == 34567, "Xiongmai TCPPort");
+        ipc_device_free(list[0]);
+    }
+}
+
+static void test_layer2_vlan_arp_and_dhcp(void)
+{
+    /* 802.1Q VLAN-tagged ARP reply frame */
+    uint8_t arp[64];
+    memset(arp, 0, sizeof(arp));
+    memset(arp, 0xff, 6);
+    wr_be16(arp + 12, 0x8100); /* 802.1Q */
+    wr_be16(arp + 14, 100);    /* VLAN 100 */
+    wr_be16(arp + 16, 0x0806); /* ARP */
+    uint8_t *a = arp + 18;
+    wr_be16(a + 0, 1);         /* Ethernet */
+    wr_be16(a + 2, 0x0800);    /* IPv4 */
+    a[4] = 6; a[5] = 4;
+    wr_be16(a + 6, 2);         /* Reply */
+    a[8] = 0xe4; a[9] = 0xe6; a[10] = 0x6c; a[11] = 0x01; a[12] = 0x02; a[13] = 0x03;
+    a[14] = 172; a[15] = 16; a[16] = 5; a[17] = 9;
+    const char *proto = NULL;
+    ipc_device_t *dev = ipc_parse_layer2_frame(arp, 18 + 28, 6000, &proto);
+    EXPECT(dev != NULL && proto && strcmp(proto, "arp") == 0, "parse 802.1Q ARP frame");
+    if (dev) {
+        EXPECT_STREQ(dev->ip, "172.16.5.9", "ARP sender IP");
+        EXPECT_STREQ(dev->mac, "e4:e6:6c:01:02:03", "ARP sender MAC");
+        ipc_device_free(dev);
+    }
+
+    /* Raw DHCP Discover frame */
+    uint8_t dhcp[320];
+    memset(dhcp, 0, sizeof(dhcp));
+    wr_be16(dhcp + 12, 0x0800); /* IPv4 */
+    uint8_t *ip = dhcp + 14;
+    uint16_t ip_tot = 20 + 8 + 250;
+    ip[0] = 0x45;
+    wr_be16(ip + 2, ip_tot);
+    ip[9] = 17; /* UDP */
+    uint8_t *udp = ip + 20;
+    wr_be16(udp + 0, 68);
+    wr_be16(udp + 2, 67);
+    wr_be16(udp + 4, 8 + 250);
+    uint8_t *bootp = udp + 8;
+    bootp[0] = 1; bootp[1] = 1; bootp[2] = 6;
+    bootp[28] = 0x84; bootp[29] = 0x9a; bootp[30] = 0x40;
+    bootp[31] = 0xaa; bootp[32] = 0xbb; bootp[33] = 0xcc;
+    memcpy(bootp + 236, "\x63\x82\x53\x63", 4);
+    /* Option 53 = DHCP Discover (1), Option 50 = Requested IP 192.168.99.77, Option 255 = End */
+    uint8_t opts[] = { 53, 1, 1, 50, 4, 192, 168, 99, 77, 255 };
+    memcpy(bootp + 240, opts, sizeof(opts));
+
+    proto = NULL;
+    dev = ipc_parse_layer2_frame(dhcp, 14 + ip_tot, 7000, &proto);
+    EXPECT(dev != NULL && proto && strcmp(proto, "dhcp") == 0, "parse DHCP Discover frame");
+    if (dev) {
+        EXPECT_STREQ(dev->ip, "192.168.99.77", "DHCP requested IP");
+        EXPECT_STREQ(dev->mac, "84:9a:40:aa:bb:cc", "DHCP client MAC");
+        EXPECT(dev->dhcp == 1, "DHCP flag");
+        ipc_device_free(dev);
+    }
+}
+
+static void test_malformed_and_fuzz_inputs(void)
+{
+    ipc_device_t *list[4] = {0};
+    const char *cases[] = {
+        "",
+        "<",
+        "<!-- unclosed comment",
+        "<ProbeMatch><![CDATA[unclosed cdata",
+        "<ProbeMatch><Scopes>onvif://www.onvif.org/bare %%% %ZZ</Scopes></ProbeMatch>",
+        "\xb3\x00short",
+        "\xff\x00\x00\x00truncated_xiongmai",
+        "    \r\n\t<<<>>><<<",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t n = ipc_parse_udp_payload((const uint8_t *)cases[i], strlen(cases[i]), "1.2.3.4", 8000, list, 4);
+        for (size_t j = 0; j < n; j++) ipc_device_free(list[j]);
+        g_pass++; /* survived without crash / ASan error */
+    }
+
+    /* Truncated / corrupted Layer 2 frames */
+    uint8_t tiny[32];
+    memset(tiny, 0x81, sizeof(tiny));
+    for (size_t sz = 0; sz <= sizeof(tiny); sz++) {
+        ipc_device_t *d = ipc_parse_layer2_frame(tiny, sz, 8000, NULL);
+        if (d) ipc_device_free(d);
+    }
+    g_pass++;
+}
+
+static void test_cache_merge_and_l3_parsers(void)
+{
+    /* Test transitive identity merge: ARP(ip+mac) + ONVIF(ip+endpoint) + SADP(mac+serial) -> 1 merged device */
+    ipc_cache_t cache;
+    ipc_cache_init(&cache, 60.0, 300.0, 64, "/nonexistent/oui.txt");
+
+    ipc_device_t *d1 = ipc_device_new("arp", "10.0.0.10", 10000);
+    ipc_strlcpy(d1->ip, "10.0.0.10", sizeof(d1->ip));
+    ipc_strlcpy(d1->mac, "e4:e6:6c:aa:bb:cc", sizeof(d1->mac));
+    ipc_cache_observe(&cache, d1);
+
+    ipc_device_t *d2 = ipc_device_new("onvif-wsdiscovery", "10.0.0.10", 10500);
+    ipc_strlcpy(d2->ip, "10.0.0.10", sizeof(d2->ip));
+    ipc_strlcpy(d2->endpoint, "urn:uuid:tiandy-1", sizeof(d2->endpoint));
+    ipc_strlcpy(d2->model, "TC-C130N", sizeof(d2->model));
+    ipc_cache_observe(&cache, d2);
+
+    ipc_device_t *d3 = ipc_device_new("onvif-http", "10.0.0.10", 11000);
+    ipc_strlcpy(d3->mac, "e4:e6:6c:aa:bb:cc", sizeof(d3->mac));
+    ipc_strlcpy(d3->serial, "SN-001", sizeof(d3->serial));
+    ipc_cache_observe(&cache, d3);
+
+    EXPECT(cache.count == 1, "cache merges 3 observations into 1 device");
+    if (cache.count == 1) {
+        EXPECT_STREQ(cache.items[0]->oui_vendor, "Tiandy", "cache resolves Tiandy OUI");
+        EXPECT_STREQ(cache.items[0]->manufacturer, "Tiandy", "cache fills manufacturer from OUI");
+        EXPECT_STREQ(cache.items[0]->model, "TC-C130N", "cache preserves ONVIF model");
+        EXPECT_STREQ(cache.items[0]->serial, "SN-001", "cache preserves serial");
+
+        strvec_t hints;
+        sv_init(&hints);
+        ipc_build_rtsp_hints(cache.items[0], &hints);
+        EXPECT(hints.count == 2 && strstr(hints.items[0], "rtsp://10.0.0.10/1") != NULL, "Tiandy RTSP hints");
+        sv_free(&hints);
+    }
+    ipc_cache_free(&cache);
+
+    /* L3 target parser */
+    strvec_t ips;
+    char err[128] = "";
+    EXPECT(ipc_parse_l3_targets("192.168.50.10-12, 10.0.0.5", &ips, err, sizeof(err)), "parse L3 IP range + single");
+    EXPECT(ips.count == 4, "L3 target count == 4");
+    sv_free(&ips);
+
+    EXPECT(ipc_parse_l3_targets("192.168.99.0/30", &ips, err, sizeof(err)), "parse L3 /30 CIDR");
+    EXPECT(ips.count == 2, "L3 /30 yields 2 host IPs");
+    sv_free(&ips);
+
+    EXPECT(!ipc_parse_l3_targets("10.0.0.0/8", &ips, err, sizeof(err)), "reject oversized /8 L3 range");
+    sv_free(&ips);
+
+    /* L3 port list parser */
+    int ports[16];
+    size_t np = ipc_parse_port_list("80, 8080, 80, 99999, 8000, abc", ports, 16);
+    EXPECT(np == 3 && ports[0] == 80 && ports[1] == 8080 && ports[2] == 8000, "parse/dedupe L3 port list");
+}
+
+int main(void)
+{
+    test_util_and_json();
+    test_onvif_and_uniview();
+    test_sadp_dvrip_dhip_xiongmai();
+    test_layer2_vlan_arp_and_dhcp();
+    test_malformed_and_fuzz_inputs();
+    test_cache_merge_and_l3_parsers();
+
+    printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

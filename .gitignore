@@ -1,4 +1,5 @@
 src/*.o
 ipc-discovery-web
 ipc-discovery-web-*
+test_suite
 dist/

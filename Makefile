@@ -13,13 +13,23 @@ endif
 TARGET   := ipc-discovery-web
 SRCS     := src/util.c src/netif.c src/protocols.c src/cache.c src/l3scan.c src/engine.c src/http.c src/main.c
 OBJS     := $(SRCS:.c=.o)
+TEST_BIN := test_suite
+TEST_SRCS:= tests/test_suite.c src/util.c src/protocols.c src/cache.c src/l3scan.c src/netif.c
 
-.PHONY: all assets clean strip install uninstall
+.PHONY: all assets test test-asan clean strip install uninstall
 
 all: $(TARGET)
 
 assets:
 	python3 scripts/gen_assets.py
+
+test: $(TEST_SRCS) src/ipc.h
+	$(CC) $(CFLAGS) -Isrc -o $(TEST_BIN) $(TEST_SRCS) $(LDFLAGS)
+	./$(TEST_BIN)
+
+test-asan: $(TEST_SRCS) src/ipc.h
+	$(CC) -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 -Isrc -o $(TEST_BIN) $(TEST_SRCS) -lpthread
+	./$(TEST_BIN)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
@@ -45,4 +55,4 @@ uninstall:
 	rm -rf "$(DESTDIR)$(PREFIX)/share/ipc-discovery"
 
 clean:
-	rm -f $(TARGET) $(OBJS) ipc-discovery-web-*
+	rm -f $(TARGET) $(TEST_BIN) $(OBJS) ipc-discovery-web-*
