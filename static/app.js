@@ -553,17 +553,8 @@
     return frag;
   }
 
-  function renderModelNameCell(device) {
-    const model = device.model || '';
-    const name = device.name || '';
-    if (!model && !name) return document.createTextNode('-');
-    if (model && name && model !== name) {
-      return el('div', null, [
-        el('div', { style: 'font-weight: 500' }, model),
-        el('div', { style: 'font-size: 11.5px; color: #64748b' }, name)
-      ]);
-    }
-    return document.createTextNode(model || name);
+  function renderModelCell(device) {
+    return document.createTextNode(display(device.model));
   }
 
   function normalizeAdminUrl(device) {
@@ -630,7 +621,7 @@
         el('td', { title: formatTimestamp(device.last_seen_ms) }, device.last_seen_ms ? formatAge(device.age_ms) : '-'),
         el('td', null, renderProtocolTags(device.protocols)),
         el('td', null, renderManufacturerCell(device)),
-        el('td', null, renderModelNameCell(device)),
+        el('td', null, renderModelCell(device)),
         el('td', { className: 'mono' }, display(device.serial)),
         el('td', { className: 'mono' }, display(device.firmware)),
         el('td', null, detailCell)
