@@ -2457,12 +2457,7 @@ void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strv
                         ipc_strlcpy(d->firmware, items[i].extra_firmware, sizeof(d->firmware));
                     }
                     if (!d->serial[0] && items[i].extra_serial[0]) {
-                        char clean_sn[129];
-                        ipc_normalize_serial(items[i].extra_serial, d->model, clean_sn, sizeof(clean_sn));
-                        if (clean_sn[0] && strcmp(clean_sn, items[i].extra_serial) != 0 && !d->raw_serial[0]) {
-                            ipc_strlcpy(d->raw_serial, items[i].extra_serial, sizeof(d->raw_serial));
-                        }
-                        ipc_strlcpy(d->serial, clean_sn[0] ? clean_sn : items[i].extra_serial, sizeof(d->serial));
+                        ipc_strlcpy(d->serial, items[i].extra_serial, sizeof(d->serial));
                     }
                 }
             }

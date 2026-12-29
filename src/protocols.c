@@ -371,8 +371,7 @@ void ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_devic
         } else if (!strcmp(key, "name") && !dev->name[0]) {
             ipc_strlcpy(dev->name, val, sizeof(dev->name));
         } else if ((!strcmp(key, "serial") || !strcmp(key, "serialnumber") ||
-                    !strcmp(key, "sn") || !strcmp(key, "devicesn") ||
-                    !strcmp(key, "deviceid") || !strcmp(key, "factoryid")) && !dev->serial[0]) {
+                    !strcmp(key, "sn") || !strcmp(key, "devicesn")) && !dev->serial[0]) {
             ipc_strlcpy(dev->serial, val, sizeof(dev->serial));
         } else if ((!strcmp(key, "version") || !strcmp(key, "firmware")) && !dev->firmware[0]) {
             ipc_strlcpy(dev->firmware, val, sizeof(dev->firmware));
@@ -1023,8 +1022,8 @@ static size_t parse_tiandy_nvss(const uint8_t *payload, size_t len, const char *
             flen[1] == 4 && !memcmp(fptr[1], "NVSS", 4)) {
             char tmp[193];
             char mac[18] = "", ip[46] = "", mask[46] = "", gw[46] = "";
-            char serial12[129] = "", serial24[129] = "", fw[193] = "", model[129] = "";
-            int channels = -1, srv_port = 0, http_port = 0;
+            char factory_id[129] = "", serial24[129] = "", fw[193] = "", model[129] = "";
+            int channels = -1, srv_port = 0, http_port = 0, activated = -1;
 
             #define COPY_NVSS_FIELD(idx, dst) do { \
                 if ((idx) < nf && flen[(idx)] > 0) { \
@@ -1051,8 +1050,13 @@ static size_t parse_tiandy_nvss(const uint8_t *payload, size_t len, const char *
             tmp[0] = '\0'; COPY_NVSS_FIELD(10, tmp);
             if (tmp[0]) { int v = ipc_parse_int_str(tmp, 0); if (v > 0 && v <= 65535) http_port = v; }
 
-            COPY_NVSS_FIELD(12, serial12);
+            COPY_NVSS_FIELD(12, factory_id);
             COPY_NVSS_FIELD(13, fw);
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(20, tmp);
+            if (!strcmp(tmp, "0")) activated = 0;
+            else if (!strcmp(tmp, "1")) activated = 1;
+
             COPY_NVSS_FIELD(22, model);
             COPY_NVSS_FIELD(24, serial24);
 
@@ -1062,7 +1066,7 @@ static size_t parse_tiandy_nvss(const uint8_t *payload, size_t len, const char *
 
             #undef COPY_NVSS_FIELD
 
-            if (ip[0] || mac[0] || serial24[0] || serial12[0]) {
+            if (ip[0] || mac[0] || serial24[0] || factory_id[0]) {
                 ipc_device_t *dev = ipc_device_new("tiandy-nvss", source_ip, now_ms);
                 if (!dev) return 0;
                 ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
@@ -1072,11 +1076,14 @@ static size_t parse_tiandy_nvss(const uint8_t *payload, size_t len, const char *
                 ipc_strlcpy(dev->manufacturer, "Tiandy", sizeof(dev->manufacturer));
                 ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
                 ipc_strlcpy(dev->model, model, sizeof(dev->model));
-                ipc_strlcpy(dev->serial, serial24[0] ? serial24 : serial12, sizeof(dev->serial));
+                /* Field 12 is Factory ID (出厂编号); Field 24 is actual Serial Number (序列号) */
+                if (factory_id[0]) ipc_strlcpy(dev->factory_id, factory_id, sizeof(dev->factory_id));
+                if (serial24[0]) ipc_strlcpy(dev->serial, serial24, sizeof(dev->serial));
                 ipc_strlcpy(dev->firmware, fw, sizeof(dev->firmware));
                 if (http_port > 0) dev->http_port = http_port;
                 if (srv_port > 0) dev->command_port = srv_port;
                 if (channels >= 0) dev->video_sources = channels;
+                if (activated >= 0) dev->activated = activated;
                 if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
                 out_list[0] = dev;
                 return 1;

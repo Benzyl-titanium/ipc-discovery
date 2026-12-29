@@ -222,7 +222,7 @@ static void serve_static(ipc_sock_t fd, const char *static_dir, const char *url_
             if (!strcmp(rel, IPC_EMBEDDED_ASSETS[i].rel_path)) {
                 send_response(fd, 200,
                               IPC_EMBEDDED_ASSETS[i].content_type,
-                              "no-cache",
+                              "no-store",
                               IPC_EMBEDDED_ASSETS[i].data,
                               IPC_EMBEDDED_ASSETS[i].len,
                               head_only);

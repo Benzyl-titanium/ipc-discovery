@@ -169,7 +169,7 @@ typedef struct {
     char     model[129];
     char     name[129];
     char     serial[129];
-    char     raw_serial[129];
+    char     factory_id[129];
     char     firmware[193];
     char     endpoint[257];
     char     web_url[257];
@@ -294,8 +294,6 @@ void     ipc_build_web_url(const char *ip, int port, const char *scheme, char *o
 bool     ipc_extract_url_host(const char *url, char *host, size_t host_sz, int *port_out);
 void     ipc_extract_rtsp_urls(const char *text, strvec_t *out);
 void     ipc_percent_decode(char *s);
-void     ipc_normalize_serial(const char *raw_sn, const char *model,
-                              char *clean_out, size_t clean_sz);
 void     ipc_warning_once(strvec_t *warnings, const char *msg);
 bool     ipc_is_active_camera_protocol(const char *proto);
 bool     ipc_is_network_device_protocol(const char *proto);

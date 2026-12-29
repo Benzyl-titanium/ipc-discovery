@@ -600,23 +600,9 @@ static void test_iface_ranking(void)
     EXPECT(ipc_iface_rank(&openwrt_br, &s_br) == 0 && s_br < s_eth, "OpenWrt br-lan stays #1 ahead of WAN eth");
 }
 
-static void test_tiandy_nvss_and_serial_normalization(void)
+static void test_tiandy_nvss_and_firmware_merge(void)
 {
-    /* 1. Serial normalization: Hikvision full DeviceSN -> 9-char short SN (no model prefix) */
-    char sn[129];
-    ipc_normalize_serial("DS-IPC-B12H-I20191015AACHD12345678", "DS-IPC-B12H-I", sn, sizeof(sn));
-    EXPECT_STREQ(sn, "D12345678", "Hikvision full DeviceSN strips model/date/batch -> 9-char SN");
-
-    ipc_normalize_serial("DS-2CD2045WD-I20210601CCCH987654321", "DS-2CD2045WD-I", sn, sizeof(sn));
-    EXPECT_STREQ(sn, "987654321", "Hikvision 9-digit SN preserved");
-
-    ipc_normalize_serial("IPC-HFW1230S-9A012345PAZ1", "IPC-HFW1230S", sn, sizeof(sn));
-    EXPECT_STREQ(sn, "9A012345PAZ1", "generic model-prefixed serial strips model");
-
-    ipc_normalize_serial("ID2282000000000000123456", "TC-C130N SPEC:AK/I3/E/Y/4mm", sn, sizeof(sn));
-    EXPECT_STREQ(sn, "ID2282000000000000123456", "Tiandy FactoryID unchanged");
-
-    /* 2. Tiandy NVSS native UDP response (Field 12 = FactoryID, reversed MAC, mask, gw, ports) */
+    /* 1. Tiandy NVSS native UDP response: Field 12 = Factory ID, Field 24 = blank Serial, Field 20 = Activated */
     const char *nvss_body =
         "IP\tIP\tNEWM4V00\tCMD\tNVSS\t33:22:11:6c:e6:e4\t255.255.255.0\t10.0.0.1\t10.0.0.1\t"
         "1\t3000\t6000\t4\t80\t1000\tID2282000000000000123456\tNVSS_V26.2.01\t6.1.22\t"
@@ -638,11 +624,29 @@ static void test_tiandy_nvss_and_serial_normalization(void)
         EXPECT_STREQ(list[0]->gateway, "10.0.0.1", "Tiandy NVSS gateway");
         EXPECT_STREQ(list[0]->manufacturer, "Tiandy", "Tiandy NVSS vendor");
         EXPECT_STREQ(list[0]->model, "TC-C130N", "Tiandy NVSS model");
-        EXPECT_STREQ(list[0]->serial, "ID2282000000000000123456", "Tiandy NVSS FactoryID serial");
-        EXPECT_STREQ(list[0]->firmware, "NVSS_V26.2.01", "Tiandy NVSS firmware");
+        EXPECT_STREQ(list[0]->factory_id, "ID2282000000000000123456", "Tiandy NVSS Factory ID (field 12)");
+        EXPECT_STREQ(list[0]->serial, "", "Tiandy NVSS keeps blank serial when field 24 is empty");
+        EXPECT_STREQ(list[0]->firmware, "NVSS_V26.2.01", "Tiandy NVSS kernel firmware");
+        EXPECT(list[0]->activated == 1, "Tiandy NVSS activated flag (field 20)");
         EXPECT(list[0]->http_port == 80 && list[0]->command_port == 3000 && list[0]->video_sources == 1,
                "Tiandy NVSS ports and channels");
         EXPECT(ipc_is_active_camera_protocol("tiandy-nvss"), "tiandy-nvss classified as active camera");
+        ipc_device_free(list[0]);
+    }
+
+    /* 2. Tiandy/SANNCE NVSS reply WITH field 24 serial populated */
+    const char *nvss_sn =
+        "IP\tIP\tNEWM4V00\tCMD\tNVSS\t33:22:11:6c:e6:e4\t255.255.255.0\t10.0.0.1\t10.0.0.1\t"
+        "1\t3000\t4000\t4\t80\t0\tID0001\tNVSS_V26.2\t6.1\t"
+        "0\t0\t1\t0\t0\t1\t0\tTC-C130N\t\tSN489495000001\t\t\t\t\t\t\t\t10.0.0.126\n\n\n";
+    blen = strlen(nvss_sn);
+    pkt[8] = (uint8_t)(blen & 0xFF); pkt[9] = (uint8_t)(blen >> 8);
+    memcpy(pkt + 10, nvss_sn, blen);
+    n = ipc_parse_udp_payload(pkt, 10 + blen, "10.0.0.126", 9001, list, 4);
+    EXPECT(n == 1, "parse Tiandy NVSS with field 24 serial");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->factory_id, "ID0001", "NVSS factory_id");
+        EXPECT_STREQ(list[0]->serial, "SN489495000001", "NVSS field 24 serial");
         ipc_device_free(list[0]);
     }
 
@@ -654,7 +658,7 @@ static void test_tiandy_nvss_and_serial_normalization(void)
     n = ipc_parse_udp_payload(pkt, 10 + slen, "10.0.0.10", 9000, list, 4);
     EXPECT(n == 0, "ignore echoed Tiandy SEEKNVSS probe");
 
-    /* 4. Cache observe stores clean Hikvision short SN + preserves raw_serial */
+    /* 4. Cache preserves exact Hikvision DeviceSN & prefers NVSS_V over APP_V deterministically */
     ipc_cache_t hcache;
     ipc_cache_init(&hcache, 60.0, 300.0, 16, "/nonexistent/oui.txt");
     ipc_device_t *hd = ipc_device_new("hikvision-sadp", "10.0.0.125", 9500);
@@ -663,10 +667,23 @@ static void test_tiandy_nvss_and_serial_normalization(void)
     ipc_strlcpy(hd->model, "DS-IPC-B12H-I", sizeof(hd->model));
     ipc_strlcpy(hd->serial, "DS-IPC-B12H-I20191015AACHD12345678", sizeof(hd->serial));
     ipc_cache_observe(&hcache, hd);
-    EXPECT(hcache.count == 1, "Hikvision cache entry");
-    if (hcache.count == 1) {
-        EXPECT_STREQ(hcache.items[0]->serial, "D12345678", "cache normalizes Hikvision serial");
-        EXPECT_STREQ(hcache.items[0]->raw_serial, "DS-IPC-B12H-I20191015AACHD12345678", "cache preserves raw_serial");
+
+    ipc_device_t *td1 = ipc_device_new("onvif-wsdiscovery", "10.0.0.126", 9500);
+    ipc_strlcpy(td1->ip, "10.0.0.126", sizeof(td1->ip));
+    ipc_strlcpy(td1->mac, "e4:e6:6c:11:22:33", sizeof(td1->mac));
+    ipc_strlcpy(td1->firmware, "APP_V3.3.0.20220623", sizeof(td1->firmware));
+    ipc_cache_observe(&hcache, td1);
+
+    ipc_device_t *td2 = ipc_device_new("tiandy-nvss", "10.0.0.126", 9510);
+    ipc_strlcpy(td2->ip, "10.0.0.126", sizeof(td2->ip));
+    ipc_strlcpy(td2->mac, "e4:e6:6c:11:22:33", sizeof(td2->mac));
+    ipc_strlcpy(td2->firmware, "NVSS_V26.2.01.20240604", sizeof(td2->firmware));
+    ipc_cache_observe(&hcache, td2);
+
+    EXPECT(hcache.count == 2, "two distinct cameras in cache");
+    if (hcache.count == 2) {
+        EXPECT_STREQ(hcache.items[0]->serial, "DS-IPC-B12H-I20191015AACHD12345678", "preserve full Hikvision DeviceSN");
+        EXPECT_STREQ(hcache.items[1]->firmware, "NVSS_V26.2.01.20240604", "NVSS kernel firmware upgrades APP_V deterministically");
     }
     ipc_cache_free(&hcache);
 }
@@ -681,7 +698,7 @@ int main(void)
     test_cache_merge_and_l3_parsers();
     test_dns_ptr_and_hostname_heuristics();
     test_iface_ranking();
-    test_tiandy_nvss_and_serial_normalization();
+    test_tiandy_nvss_and_firmware_merge();
 
     printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

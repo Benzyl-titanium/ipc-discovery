@@ -692,8 +692,8 @@
       ['设备名称', display(device.name)],
       ['序列号 (SN)', display(device.serial)]
     ];
-    if (device.raw_serial && device.raw_serial !== device.serial) {
-      rows.push(['完整出厂编码', display(device.raw_serial)]);
+    if (device.factory_id) {
+      rows.push(['出厂编号', display(device.factory_id)]);
     }
     rows.push(
       ['固件版本', display(device.firmware)],
