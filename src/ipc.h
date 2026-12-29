@@ -340,9 +340,11 @@ uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_
                                    const char *local_ip, const strvec_t *skip_ips,
                                    const ipc_config_t *cfg, strvec_t *warnings);
 size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
-                                 const strvec_t *skip_ips, ipc_device_t **out_list,
-                                 size_t max_out, int max_workers);
+                                 const strvec_t *skip_ips, const int *ports, size_t nports,
+                                 volatile int *cancel_flag, volatile size_t *done_counter,
+                                 ipc_device_t **out_list, size_t max_out, int max_workers);
 ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports);
+size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 
 /* ---------- engine.c ---------- */
 ipc_engine_t *ipc_engine_create(const ipc_config_t *initial_cfg);
@@ -358,13 +360,16 @@ void          ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb);
 bool          ipc_engine_scan(ipc_engine_t *eng, strbuf_t *sb);
 bool          ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
                                  bool temp_route, const char *gateway, bool temp_ip,
+                                 const int *http_ports, size_t n_http_ports,
                                  strbuf_t *sb, int *http_status_out);
+bool          ipc_engine_cancel_scan(ipc_engine_t *eng, strbuf_t *sb);
 bool          ipc_engine_clear(ipc_engine_t *eng, strbuf_t *sb);
 bool          ipc_engine_probe_device(ipc_engine_t *eng, const char *ip,
                                       const int *ports, size_t nports,
                                       strbuf_t *sb, int *http_status_out);
 int           ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
                                   const char *gateway, bool no_temp_route,
+                                  const int *http_ports, size_t n_http_ports,
                                   double timeout_sec, bool json_out, bool pretty);
 
 /* ---------- http.c ---------- */

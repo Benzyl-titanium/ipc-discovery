@@ -19,6 +19,7 @@ typedef enum {
     CMD_STATUS = 0,
     CMD_SCAN,
     CMD_L3_SCAN,
+    CMD_CANCEL_SCAN,
     CMD_CLEAR,
     CMD_OBSERVE_DEVICE,
     CMD_STOP
@@ -32,6 +33,8 @@ typedef struct cmd_node {
     bool             temp_route;
     bool             temp_ip;
     double           wait_sec;
+    int              http_ports[16];
+    size_t           n_http_ports;
     strvec_t         udp_targets;
     strvec_t         http_targets;
     /* Single-device observe payload */
@@ -109,6 +112,13 @@ struct ipc_engine {
     uint64_t        started_at_ms;
     char            last_error[256];
 
+    /* Live scan progress & cancel flag */
+    char            scan_mode[16];
+    char            scan_subnet[256];
+    size_t          scan_total;
+    volatile size_t scan_completed;
+    volatile int    scan_cancel;
+
     /* Startup sync */
     pthread_mutex_t start_lock;
     pthread_cond_t  start_cond;
@@ -141,8 +151,16 @@ static void service_json_unlocked(const ipc_engine_t *e, strbuf_t *sb)
     else sb_append(sb, "null");
     sb_append(sb, ",\"last_error\":");
     sb_json_str(sb, e->last_error);
-    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"linux\",\"npcap_available\":false,\"config\":",
-               ipc_is_root() ? "true" : "false");
+    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"linux\",\"npcap_available\":false,\"scan_progress\":{\"active\":%s,\"mode\":",
+               ipc_is_root() ? "true" : "false",
+               e->scanning ? "true" : "false");
+    sb_json_str(sb, e->scan_mode);
+    sb_append(sb, ",\"subnet\":");
+    sb_json_str(sb, e->scan_subnet);
+    size_t comp = e->scan_completed;
+    if (e->scan_total > 0 && comp > e->scan_total) comp = e->scan_total;
+    sb_appendf(sb, ",\"total\":%zu,\"completed\":%zu,\"cancelled\":%s},\"config\":",
+               e->scan_total, comp, e->scan_cancel ? "true" : "false");
     ipc_config_to_json(&e->config, sb);
     sb_append(sb, "}");
 }
@@ -255,6 +273,10 @@ typedef struct {
     strvec_t        targets;
     char            local_ip[46];
     strvec_t        skip_ips;
+    int             ports[16];
+    size_t          nports;
+    volatile int   *cancel_flag;
+    volatile size_t *done_counter;
     ipc_device_t  **devices;
     size_t          count;
     bool            done;
@@ -271,6 +293,8 @@ static void *l3_http_job_fn(void *arg)
     size_t n = 0;
     if (found) {
         n = ipc_probe_l3_http_targets(&job->targets, job->local_ip, &job->skip_ips,
+                                      job->nports > 0 ? job->ports : NULL, job->nports,
+                                      job->cancel_flag, job->done_counter,
                                       found, MAX_L3_TARGET_IPS, 24);
     }
     pthread_mutex_lock(&job->lock);
@@ -457,13 +481,14 @@ static void *worker_thread_fn(void *arg)
         ipc_cache_prune(&cache, ipc_now_ms());
 
         if (scan_active) {
-            if (scan_rounds_left > 0 && now >= scan_next_send) {
+            bool cancelled = (eng->scan_cancel != 0);
+            if (!cancelled && scan_rounds_left > 0 && now >= scan_next_send) {
                 stats.probes_sent += ipc_send_round(&socks, &scan_probes, &iface, &cfg, &warnings);
                 scan_rounds_left--;
                 scan_next_send = now + (uint64_t)(cfg.retry_interval * 1000.0);
                 continue;
             }
-            if (is_l3_scan && l3_index < l3_targets.count && now >= l3_next_send) {
+            if (!cancelled && is_l3_scan && l3_index < l3_targets.count && now >= l3_next_send) {
                 stats.probes_sent += ipc_send_l3_unicast_batch(
                     &socks, &scan_probes, &l3_targets, l3_index, L3_BATCH_HOSTS,
                     iface.address, &l3_self_ips, &cfg, &warnings);
@@ -478,7 +503,7 @@ static void *worker_thread_fn(void *arg)
                 http_done = l3_http_job->done;
                 pthread_mutex_unlock(&l3_http_job->lock);
             }
-            if (now >= scan_deadline && (!is_l3_scan || l3_index >= l3_targets.count) && http_done) {
+            if ((cancelled || (now >= scan_deadline && (!is_l3_scan || l3_index >= l3_targets.count))) && http_done) {
                 if (l3_http_job) {
                     if (l3_http_job->started) pthread_join(l3_http_job->tid, NULL);
                     for (size_t i = 0; i < l3_http_job->count; i++) {
@@ -511,6 +536,11 @@ static void *worker_thread_fn(void *arg)
 
                 pthread_mutex_lock(&eng->lock);
                 eng->scanning = false;
+                eng->scan_mode[0] = '\0';
+                eng->scan_subnet[0] = '\0';
+                eng->scan_total = 0;
+                eng->scan_completed = 0;
+                eng->scan_cancel = 0;
                 strbuf_t svc_sb;
                 sb_init(&svc_sb);
                 service_json_unlocked(eng, &svc_sb);
@@ -601,9 +631,20 @@ static void *worker_thread_fn(void *arg)
                 if (!cmd) break;
 
                 if (cmd->type == CMD_STOP) {
+                    eng->scan_cancel = 1;
                     stop_flag = true;
                     cmd_node_reply(cmd, true, "{\"ok\":true}");
                     break;
+                } else if (cmd->type == CMD_CANCEL_SCAN) {
+                    eng->scan_cancel = 1;
+                    strbuf_t svc_sb, res_sb;
+                    sb_init(&svc_sb); sb_init(&res_sb);
+                    get_service_json(eng, &svc_sb);
+                    sb_append(&res_sb, "{\"ok\":true,\"cancelled\":true,\"service\":");
+                    sb_append(&res_sb, svc_sb.data);
+                    sb_append(&res_sb, "}");
+                    cmd_node_reply(cmd, true, res_sb.data);
+                    sb_free(&svc_sb); sb_free(&res_sb);
                 } else if (cmd->type == CMD_STATUS) {
                     strbuf_t svc_sb, res_sb;
                     sb_init(&svc_sb); sb_init(&res_sb);
@@ -648,6 +689,11 @@ static void *worker_thread_fn(void *arg)
                     if (!scan_active) {
                         pthread_mutex_lock(&eng->lock);
                         eng->scanning = true;
+                        ipc_strlcpy(eng->scan_mode, "l2", sizeof(eng->scan_mode));
+                        eng->scan_subnet[0] = '\0';
+                        eng->scan_total = 0;
+                        eng->scan_completed = 0;
+                        eng->scan_cancel = 0;
                         pthread_mutex_unlock(&eng->lock);
                         scan_active = true;
                         is_l3_scan = false;
@@ -671,6 +717,11 @@ static void *worker_thread_fn(void *arg)
                     }
                     pthread_mutex_lock(&eng->lock);
                     eng->scanning = true;
+                    ipc_strlcpy(eng->scan_mode, "l3", sizeof(eng->scan_mode));
+                    ipc_strlcpy(eng->scan_subnet, cmd->subnet, sizeof(eng->scan_subnet));
+                    eng->scan_total = cmd->http_targets.count;
+                    eng->scan_completed = 0;
+                    eng->scan_cancel = 0;
                     pthread_mutex_unlock(&eng->lock);
 
                     sv_free(&l3_self_ips);
@@ -719,6 +770,12 @@ static void *worker_thread_fn(void *arg)
                         sv_copy(&l3_http_job->targets, &cmd->http_targets);
                         ipc_strlcpy(l3_http_job->local_ip, iface.address, sizeof(l3_http_job->local_ip));
                         sv_copy(&l3_http_job->skip_ips, &l3_self_ips);
+                        if (cmd->n_http_ports > 0) {
+                            memcpy(l3_http_job->ports, cmd->http_ports, cmd->n_http_ports * sizeof(int));
+                            l3_http_job->nports = cmd->n_http_ports;
+                        }
+                        l3_http_job->cancel_flag = &eng->scan_cancel;
+                        l3_http_job->done_counter = &eng->scan_completed;
                         l3_http_job->wakeup_w = wakeup_w;
                         pthread_mutex_init(&l3_http_job->lock, NULL);
                         pthread_attr_t hattr;
@@ -985,6 +1042,7 @@ static bool start_worker_locked(ipc_engine_t *e, strbuf_t *out_sb)
 
 static void stop_worker_locked(ipc_engine_t *e)
 {
+    e->scan_cancel = 1;
     pthread_mutex_lock(&e->lock);
     bool has = e->has_worker;
     int wfd = e->wakeup_w;
@@ -1189,6 +1247,7 @@ bool ipc_engine_scan(ipc_engine_t *eng, strbuf_t *sb)
 
 bool ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
                         bool temp_route, const char *gateway, bool temp_ip,
+                        const int *http_ports, size_t n_http_ports,
                         strbuf_t *sb, int *http_status_out)
 {
     strvec_t http_targets, bcasts;
@@ -1217,6 +1276,11 @@ bool ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
     ipc_strlcpy(cmd->gateway, gw_clean, sizeof(cmd->gateway));
     cmd->temp_route = temp_route;
     cmd->temp_ip = temp_ip;
+    if (http_ports && n_http_ports > 0) {
+        size_t cp = n_http_ports > 16 ? 16 : n_http_ports;
+        memcpy(cmd->http_ports, http_ports, cp * sizeof(int));
+        cmd->n_http_ports = cp;
+    }
     for (size_t i = 0; i < bcasts.count; i++) sv_add_unique(&cmd->udp_targets, bcasts.items[i]);
     for (size_t i = 0; i < http_targets.count; i++) {
         sv_add_unique(&cmd->udp_targets, http_targets.items[i]);
@@ -1233,12 +1297,30 @@ bool ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
     if (batches < 1) batches = 1;
     double est_send = (double)batches * ((double)L3_BATCH_INTERVAL_MS / 1000.0);
     cmd->wait_sec = (sw > est_send + 2.5) ? sw : (est_send + 2.5);
-    double http_est = ((double)cmd->http_targets.count / 24.0) * 1.5 + 4.0;
+    size_t port_mult = cmd->n_http_ports > 0 ? cmd->n_http_ports : 1;
+    double http_est = ((double)cmd->http_targets.count * (double)port_mult / 24.0) * 1.5 + 4.0;
     int timeout = (int)(cmd->wait_sec + http_est + 15.0);
     if (timeout < 30) timeout = 30;
 
     bool ok = send_cmd_wait(eng, cmd, timeout, sb);
     if (http_status_out) *http_status_out = ok ? 200 : 409;
+    return ok;
+}
+
+bool ipc_engine_cancel_scan(ipc_engine_t *eng, strbuf_t *sb)
+{
+    if (!eng) return false;
+    eng->scan_cancel = 1;
+    cmd_node_t *cmd = cmd_node_new(CMD_CANCEL_SCAN);
+    if (!cmd) {
+        if (sb) ipc_error_json("内存不足", NULL, sb);
+        return false;
+    }
+    if (sb) return send_cmd_wait(eng, cmd, 5, sb);
+    strbuf_t dummy;
+    sb_init(&dummy);
+    bool ok = send_cmd_wait(eng, cmd, 5, &dummy);
+    sb_free(&dummy);
     return ok;
 }
 
@@ -1284,6 +1366,7 @@ bool ipc_engine_probe_device(ipc_engine_t *eng, const char *ip,
 
 int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
                         const char *gateway, bool no_temp_route,
+                        const int *http_ports, size_t n_http_ports,
                         double timeout_sec, bool json_out, bool pretty)
 {
     (void)pretty;
@@ -1418,6 +1501,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         ipc_device_t **hdevs = calloc(MAX_L3_TARGET_IPS, sizeof(ipc_device_t *));
         if (hdevs) {
             size_t hn = ipc_probe_l3_http_targets(&http_targets, iface.address, &skip,
+                                                  http_ports, n_http_ports, NULL, NULL,
                                                   hdevs, MAX_L3_TARGET_IPS, 24);
             for (size_t i = 0; i < hn; i++) {
                 stats.datagrams_received++;

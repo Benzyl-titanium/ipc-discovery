@@ -1284,10 +1284,35 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
     return NULL;
 }
 
+size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports)
+{
+    if (!spec || !*spec || !ports_out || max_ports == 0) return 0;
+    char *copy = strdup(spec);
+    if (!copy) return 0;
+    size_t count = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",; \t\r\n", &save); tok && count < max_ports;
+         tok = strtok_r(NULL, ",; \t\r\n", &save)) {
+        int p = ipc_parse_int_str(tok, 0);
+        if (p < 1 || p > 65535) continue;
+        bool dup = false;
+        for (size_t i = 0; i < count; i++) {
+            if (ports_out[i] == p) { dup = true; break; }
+        }
+        if (!dup) ports_out[count++] = p;
+    }
+    free(copy);
+    return count;
+}
+
 typedef struct {
     const strvec_t  *candidates;
     size_t           next_idx;
     pthread_mutex_t  lock;
+    int              ports[16];
+    size_t           nports;
+    volatile int    *cancel_flag;
+    volatile size_t *done_counter;
     ipc_device_t   **out_list;
     size_t           max_out;
     size_t           out_count;
@@ -1299,6 +1324,7 @@ static void *http_probe_worker(void *arg)
 {
     http_pool_ctx_t *ctx = (http_pool_ctx_t *)arg;
     for (;;) {
+        if (ctx->cancel_flag && *ctx->cancel_flag) break;
         pthread_mutex_lock(&ctx->lock);
         if (ctx->next_idx >= ctx->candidates->count) {
             pthread_mutex_unlock(&ctx->lock);
@@ -1307,20 +1333,27 @@ static void *http_probe_worker(void *arg)
         const char *ip = ctx->candidates->items[ctx->next_idx++];
         pthread_mutex_unlock(&ctx->lock);
 
-        ipc_device_t *dev = probe_single_http_endpoint(ip, 80, ctx->now_ms, &ctx->oui_db);
+        ipc_device_t *dev = NULL;
+        for (size_t p = 0; p < ctx->nports; p++) {
+            if (ctx->cancel_flag && *ctx->cancel_flag) break;
+            dev = probe_single_http_endpoint(ip, ctx->ports[p], ctx->now_ms, &ctx->oui_db);
+            if (dev) break;
+        }
         if (dev) {
             pthread_mutex_lock(&ctx->lock);
             if (ctx->out_count < ctx->max_out) ctx->out_list[ctx->out_count++] = dev;
             else ipc_device_free(dev);
             pthread_mutex_unlock(&ctx->lock);
         }
+        if (ctx->done_counter) __sync_add_and_fetch(ctx->done_counter, 1);
     }
     return NULL;
 }
 
 size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
-                                 const strvec_t *skip_ips, ipc_device_t **out_list,
-                                 size_t max_out, int max_workers)
+                                 const strvec_t *skip_ips, const int *ports, size_t nports,
+                                 volatile int *cancel_flag, volatile size_t *done_counter,
+                                 ipc_device_t **out_list, size_t max_out, int max_workers)
 {
     if (!target_ips || target_ips->count == 0 || !out_list || max_out == 0) return 0;
 
@@ -1342,9 +1375,19 @@ size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_i
     http_pool_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.candidates = &cands;
+    ctx.cancel_flag = cancel_flag;
+    ctx.done_counter = done_counter;
     ctx.out_list = out_list;
     ctx.max_out = max_out;
     ctx.now_ms = ipc_now_ms();
+    if (ports && nports > 0) {
+        size_t cp = nports > 16 ? 16 : nports;
+        memcpy(ctx.ports, ports, cp * sizeof(int));
+        ctx.nports = cp;
+    } else {
+        ctx.ports[0] = 80;
+        ctx.nports = 1;
+    }
     pthread_mutex_init(&ctx.lock, NULL);
     oui_db_init(&ctx.oui_db, NULL);
 

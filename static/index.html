@@ -86,10 +86,16 @@
             <input type="checkbox" id="l3-temp-route-chk" checked> 自动临时路由/辅助IP
           </label>
           <input type="text" id="l3-gateway-input" class="form-input l3-gateway-input" placeholder="可选下一跳网关 (留空=同网线直连)">
+          <input type="text" id="l3-ports-input" class="form-input l3-ports-input" placeholder="HTTP端口 (默认 80)" title="三层 HTTP 探测端口列表，逗号分隔，如 80,8000,8080">
           <button id="l3-scan-btn" class="btn btn-primary" type="button" disabled>
             <span class="spinner hidden" id="l3-scan-spinner"></span>
             <span id="l3-scan-btn-text">三层扫描选定网段</span>
           </button>
+          <button id="l3-cancel-btn" class="btn btn-danger btn-sm hidden" type="button">取消扫描</button>
+        </div>
+        <div id="l3-progress-wrap" class="l3-progress-wrap hidden">
+          <div class="l3-progress-bar"><div id="l3-progress-fill" class="l3-progress-fill" style="width:0%"></div></div>
+          <span id="l3-progress-text" class="l3-progress-text">准备探测...</span>
         </div>
       </div>
 

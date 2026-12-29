@@ -434,6 +434,9 @@ static void handle_client_request(client_ctx_t *ctx)
         if (!strcmp(raw_target, "/api/scan")) {
             bool ok = ipc_engine_scan(srv->engine, &sb);
             send_json(fd, ok ? 200 : 409, sb.data, false);
+        } else if (!strcmp(raw_target, "/api/scan/cancel")) {
+            bool ok = ipc_engine_cancel_scan(srv->engine, &sb);
+            send_json(fd, ok ? 200 : 409, sb.data, false);
         } else if (!strcmp(raw_target, "/api/l3-scan")) {
             const char *subnet = jval_str(jval_get(jbody, "subnet"), "");
             if (!subnet || !*subnet) {
@@ -446,8 +449,21 @@ static void handle_client_request(client_ctx_t *ctx)
                 bool temp_ip = srv->disable_temp_route
                     ? false
                     : jval_as_bool(jval_get(jbody, "temp_ip"), true, NULL);
+                int hports[16];
+                size_t nhports = 0;
+                const jval_t *jp = jval_get(jbody, "ports");
+                if (jp && jp->type == J_ARRAY) {
+                    for (size_t i = 0; i < jp->u.arr.count && nhports < 16; i++) {
+                        bool pok = false;
+                        int pv = jval_as_int(jp->u.arr.items[i], 0, &pok);
+                        if (pok && pv >= 1 && pv <= 65535) hports[nhports++] = pv;
+                    }
+                } else if (jp && jp->type == J_STR) {
+                    nhports = ipc_parse_port_list(jp->u.str, hports, 16);
+                }
                 int status_code = 200;
-                ipc_engine_l3_scan(srv->engine, subnet, temp_route, gateway, temp_ip, &sb, &status_code);
+                ipc_engine_l3_scan(srv->engine, subnet, temp_route, gateway, temp_ip,
+                                   nhports > 0 ? hports : NULL, nhports, &sb, &status_code);
                 send_json(fd, status_code, sb.data, false);
             }
         } else if (!strcmp(raw_target, "/api/clear")) {
@@ -633,8 +649,12 @@ void ipc_http_close(ipc_http_server_t *srv)
 {
     if (!srv) return;
     if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
-    /* Wait briefly for in-flight HTTP threads to finish */
-    for (int i = 0; i < 30; i++) {
+    if (srv->engine) {
+        /* Cancel any in-flight blocking L3 scan so client threads exit promptly */
+        ipc_engine_cancel_scan(srv->engine, NULL);
+    }
+    /* Wait for all in-flight HTTP threads to finish before freeing srv */
+    for (int i = 0; i < 220; i++) {
         pthread_mutex_lock(&srv->active_lock);
         int active = srv->active_clients;
         pthread_mutex_unlock(&srv->active_lock);

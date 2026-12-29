@@ -88,6 +88,7 @@ static void print_usage(const char *prog)
         "  --oneshot                 执行一次性终端扫描而非启动 Web 服务\n"
         "  -s, --subnet SPEC         指定三层扫描网段/范围，如 192.168.2.0/24\n"
         "  -g, --gateway IP          三层扫描可选下一跳网关（留空则同网线临时辅助 IP）\n"
+        "  --l3-ports PORTS          三层 HTTP 探测端口列表，如 80,8000,8080 (默认: 80)\n"
         "  --no-temp-route           三层扫描时不自动添加临时路由/辅助 IP\n"
         "  -t, --timeout SEC         一次性扫描等待时间秒数 (默认: 4)\n"
         "  --json                    以 JSON 格式输出\n"
@@ -118,6 +119,7 @@ enum {
     OPT_ACCESS_LOG,
     OPT_LIST_IFACES,
     OPT_ONESHOT,
+    OPT_L3_PORTS,
     OPT_NO_TEMP_ROUTE,
     OPT_JSON,
     OPT_PRETTY,
@@ -151,6 +153,8 @@ int main(int argc, char **argv)
     bool disable_temp_route = env_bool("IPC_DISABLE_TEMP_ROUTE");
     char subnet[512] = "";
     char gateway[46] = "";
+    int l3_ports[16];
+    size_t n_l3_ports = 0;
     double timeout_sec = 4.0;
     bool no_autostart = false;
     bool access_log = false;
@@ -192,6 +196,7 @@ int main(int argc, char **argv)
         { "oneshot",               no_argument,       NULL, OPT_ONESHOT },
         { "subnet",                required_argument, NULL, 's' },
         { "gateway",               required_argument, NULL, 'g' },
+        { "l3-ports",              required_argument, NULL, OPT_L3_PORTS },
         { "no-temp-route",         no_argument,       NULL, OPT_NO_TEMP_ROUTE },
         { "timeout",               required_argument, NULL, 't' },
         { "json",                  no_argument,       NULL, OPT_JSON },
@@ -230,6 +235,7 @@ int main(int argc, char **argv)
             case OPT_ONESHOT: oneshot = true; break;
             case 's': ipc_strlcpy(subnet, optarg, sizeof(subnet)); oneshot = true; break;
             case 'g': ipc_strlcpy(gateway, optarg, sizeof(gateway)); break;
+            case OPT_L3_PORTS: n_l3_ports = ipc_parse_port_list(optarg, l3_ports, 16); break;
             case OPT_NO_TEMP_ROUTE: no_temp_route = true; break;
             case 't': timeout_sec = atof(optarg); break;
             case OPT_JSON: json_out = true; break;
@@ -282,7 +288,9 @@ int main(int argc, char **argv)
 
     if (oneshot) {
         if (timeout_sec <= 0) timeout_sec = 4.0;
-        return ipc_run_oneshot_cli(&cfg, subnet, gateway, no_temp_route, timeout_sec, json_out, pretty);
+        return ipc_run_oneshot_cli(&cfg, subnet, gateway, no_temp_route,
+                                   n_l3_ports > 0 ? l3_ports : NULL, n_l3_ports,
+                                   timeout_sec, json_out, pretty);
     }
 
     if (port < 1 || port > 65535) {

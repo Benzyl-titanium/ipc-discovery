@@ -51,9 +51,14 @@
     l3SubnetInput: document.getElementById('l3-subnet-input'),
     l3TempRouteChk: document.getElementById('l3-temp-route-chk'),
     l3GatewayInput: document.getElementById('l3-gateway-input'),
+    l3PortsInput: document.getElementById('l3-ports-input'),
     l3ScanBtn: document.getElementById('l3-scan-btn'),
     l3ScanSpinner: document.getElementById('l3-scan-spinner'),
     l3ScanBtnText: document.getElementById('l3-scan-btn-text'),
+    l3CancelBtn: document.getElementById('l3-cancel-btn'),
+    l3ProgressWrap: document.getElementById('l3-progress-wrap'),
+    l3ProgressFill: document.getElementById('l3-progress-fill'),
+    l3ProgressText: document.getElementById('l3-progress-text'),
     clearBtn: document.getElementById('clear-btn'),
     toggleServiceBtn: document.getElementById('toggle-service-btn'),
     toggleSettingsBtn: document.getElementById('toggle-settings-btn'),
@@ -251,6 +256,10 @@
     els.l3PresetSelect.disabled = state.busy || !state.running;
     els.l3TempRouteChk.disabled = state.busy || !state.running;
     els.l3GatewayInput.disabled = state.busy || !state.running || !els.l3TempRouteChk.checked;
+    if (els.l3PortsInput) els.l3PortsInput.disabled = state.busy || !state.running;
+    if (els.l3CancelBtn) {
+      els.l3CancelBtn.classList.toggle('hidden', !state.l3Scanning);
+    }
     els.clearBtn.disabled = state.busy || !state.running;
     els.toggleServiceBtn.disabled = state.busy;
     els.ifaceSelect.disabled = state.busy;
@@ -708,6 +717,19 @@
     }
   }
 
+  function updateProgressUI(prog) {
+    if (!els.l3ProgressWrap) return;
+    if (prog && prog.active && prog.mode === 'l3' && prog.total > 0) {
+      const pct = Math.min(100, Math.round((prog.completed / prog.total) * 100));
+      els.l3ProgressWrap.classList.remove('hidden');
+      els.l3ProgressFill.style.width = pct + '%';
+      els.l3ProgressText.textContent = (prog.cancelled ? '正在取消并清理临时路由... ' : '正在探测 ') +
+        (prog.subnet || '') + ' · HTTP ' + prog.completed + ' / ' + prog.total + ' (' + pct + '%)';
+    } else if (!state.l3Scanning) {
+      els.l3ProgressWrap.classList.add('hidden');
+    }
+  }
+
   async function triggerL3Scan() {
     if (state.busy || !state.running) return;
     const subnet = (els.l3SubnetInput.value || '').trim();
@@ -717,29 +739,60 @@
     }
     const useTempRoute = Boolean(els.l3TempRouteChk.checked);
     const gateway = useTempRoute ? (els.l3GatewayInput.value || '').trim() : '';
+    const portsStr = els.l3PortsInput ? (els.l3PortsInput.value || '').trim() : '';
 
     state.busy = true;
     state.scanning = true;
     state.l3Scanning = true;
     syncControlsState();
+    if (els.l3ProgressWrap) {
+      els.l3ProgressWrap.classList.remove('hidden');
+      els.l3ProgressFill.style.width = '5%';
+      els.l3ProgressText.textContent = '正在准备探测 ' + subnet + '...';
+    }
+
+    const progTimer = setInterval(async function () {
+      try {
+        const h = await apiRequest('/api/health');
+        if (h && h.service && h.service.scan_progress) {
+          updateProgressUI(h.service.scan_progress);
+        }
+      } catch (_e) {}
+    }, 600);
+
     try {
+      const body = {
+        subnet: subnet,
+        temp_route: useTempRoute,
+        gateway: gateway,
+        temp_ip: true
+      };
+      if (portsStr) body.ports = portsStr;
       const data = await apiRequest('/api/l3-scan', {
         method: 'POST',
-        body: {
-          subnet: subnet,
-          temp_route: useTempRoute,
-          gateway: gateway,
-          temp_ip: true
-        }
+        body: body
       });
       applyResultPayload(data);
     } catch (err) {
       showError('三层扫描请求失败：' + err.message);
     } finally {
+      clearInterval(progTimer);
       state.busy = false;
       state.scanning = false;
       state.l3Scanning = false;
+      if (els.l3ProgressWrap) els.l3ProgressWrap.classList.add('hidden');
       syncControlsState();
+    }
+  }
+
+  async function cancelL3Scan() {
+    if (!state.l3Scanning) return;
+    if (els.l3CancelBtn) els.l3CancelBtn.disabled = true;
+    try {
+      await apiRequest('/api/scan/cancel', { method: 'POST', body: {} });
+    } catch (_e) {
+    } finally {
+      if (els.l3CancelBtn) els.l3CancelBtn.disabled = false;
     }
   }
 
@@ -931,6 +984,7 @@
   function bindEvents() {
     els.scanBtn.addEventListener('click', triggerScan);
     els.l3ScanBtn.addEventListener('click', triggerL3Scan);
+    if (els.l3CancelBtn) els.l3CancelBtn.addEventListener('click', cancelL3Scan);
     els.l3PresetSelect.addEventListener('change', function () {
       if (els.l3PresetSelect.value) {
         els.l3SubnetInput.value = els.l3PresetSelect.value;

@@ -426,6 +426,41 @@ body {
   font-size: 12.5px;
 }
 
+.l3-ports-input {
+  width: 175px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.l3-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.l3-progress-bar {
+  flex: 1;
+  height: 7px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.l3-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--primary), #38bdf8);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.l3-progress-text {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .settings-panel {
   margin-top: 16px;
   padding-top: 16px;
