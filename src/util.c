@@ -1033,6 +1033,14 @@ void ipc_iface_to_json(const ipc_iface_t *iface, strbuf_t *sb)
     sb_json_str(sb, iface->broadcast);
     sb_append(sb, ",\"mac\":");
     sb_json_str(sb, iface->mac);
+    if (iface->kind[0]) {
+        sb_append(sb, ",\"kind\":");
+        sb_json_str(sb, iface->kind);
+    }
+    if (iface->description[0]) {
+        sb_append(sb, ",\"description\":");
+        sb_json_str(sb, iface->description);
+    }
     sb_append(sb, "}");
 }
 

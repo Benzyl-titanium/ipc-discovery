@@ -360,8 +360,18 @@
       if (data.npcap_available !== undefined) state.npcapAvailable = Boolean(data.npcap_available);
       state.interfaces = interfaces;
 
+      const kindLabelMap = {
+        ethernet: '有线',
+        wifi: 'Wi-Fi',
+        bridge: '网桥',
+        virtual: '虚拟',
+        wan: 'WAN'
+      };
+      const defObj = interfaces.find(function (x) { return x.name === defName; });
+      const defKindTag = defObj && kindLabelMap[defObj.kind] ? ' · ' + kindLabelMap[defObj.kind] : '';
+
       els.ifaceSelect.textContent = '';
-      const autoLabel = defName ? '自动选择 (当前推荐: ' + defName + ')' : '自动选择网卡';
+      const autoLabel = defName ? '自动选择 (当前推荐: ' + defName + defKindTag + ')' : '自动选择网卡';
       els.ifaceSelect.appendChild(el('option', { value: '' }, autoLabel));
 
       els.l3PresetSelect.textContent = '';
@@ -369,7 +379,8 @@
 
       const seenCidrs = {};
       interfaces.forEach(function (iface) {
-        let label = iface.name + ' — ' + iface.address + ' / ' + iface.netmask;
+        const kTag = kindLabelMap[iface.kind] ? ' [' + kindLabelMap[iface.kind] + ']' : '';
+        let label = iface.name + kTag + ' — ' + iface.address + ' / ' + iface.netmask;
         if (iface.description && iface.description !== iface.name) {
           const shortDesc = iface.description.length > 36
             ? iface.description.slice(0, 35) + '…'
@@ -382,7 +393,7 @@
         if (cidr && !seenCidrs[cidr]) {
           seenCidrs[cidr] = true;
           els.l3PresetSelect.appendChild(
-            el('option', { value: cidr }, cidr + ' (' + iface.name + ' 所在网段)')
+            el('option', { value: cidr }, cidr + ' (' + iface.name + kTag + ')')
           );
         }
       });

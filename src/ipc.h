@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.3.3-c"
+#define IPC_VERSION              "1.3.4-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -119,7 +119,10 @@ typedef struct {
     char     netmask[46];
     char     broadcast[46];
     char     mac[18];
+    char     kind[16];        /* "ethernet", "bridge", "wifi", "virtual", "wan", "other" */
+    char     description[96]; /* optional OS adapter description */
     uint32_t ifindex;
+    bool     has_carrier;
 } ipc_iface_t;
 
 /* Engine configuration */
@@ -294,6 +297,7 @@ int      ipc_run_cmd_argv(const char *bin, char *const argv[], char *out_buf, si
 const char *ipc_find_ip_bin(void);
 
 /* ---------- netif.c ---------- */
+int    ipc_iface_rank(const ipc_iface_t *iface, int *subrank_out);
 size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out);
 bool   ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz);
 bool   ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, size_t err_sz);

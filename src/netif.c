@@ -12,12 +12,27 @@
 #include <net/if.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #elif defined(__APPLE__)
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/sockio.h>
+#if defined(__has_include)
+#if __has_include(<net/if_media.h>)
+#include <net/if_media.h>
+#endif
+#endif
+#ifndef IFM_NMASK
+#define IFM_NMASK     0x000000e0
+#define IFM_TYPE(x)   ((x) & IFM_NMASK)
+#define IFM_ETHER     0x00000020
+#define IFM_IEEE80211 0x00000080
+#define IFM_AVALID    0x00000001
+#define IFM_ACTIVE    0x00000002
+#endif
 #endif
 
 static void calc_broadcast(const char *addr, const char *mask, char out[46])
@@ -30,10 +45,127 @@ static void calc_broadcast(const char *addr, const char *mask, char out[46])
     ipc_strlcpy(out, "255.255.255.255", 46);
 }
 
-static int iface_name_cmp(const void *a, const void *b)
+static bool is_docker_hex_bridge(const char *name)
+{
+    if (!name || strncmp(name, "br-", 3) != 0) return false;
+    const char *p = name + 3;
+    size_t len = strlen(p);
+    if (len < 8) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isxdigit((unsigned char)p[i])) return false;
+    }
+    return true;
+}
+
+static bool is_virtual_iface_text(const char *s)
+{
+    if (!s || !*s) return false;
+    static const char *const kws[] = {
+        "docker", "podman", "veth", "virbr", "cni", "flannel", "calico", "kube",
+        "lxc", "lxd", "incus", "vbox", "virtualbox", "vmnet", "vmenet", "vmware",
+        "vethernet", "hyper-v", "wsl", "tailscale", "wireguard", "wintun",
+        "zerotier", "radmin", "hamachi", "npcap", "loopback", "bluetooth",
+        "wan miniport", "openvpn", "tap-windows", "anyconnect", "sangfor",
+        "fortinet", "easytier", "clash", "mihomo", "sing-box", "virtual",
+        "km-test", "tunnel", NULL
+    };
+    for (int i = 0; kws[i]; i++) {
+        if (ipc_strcasestr(s, kws[i])) return true;
+    }
+    return false;
+}
+
+static bool is_virtual_iface_name(const char *name)
+{
+    if (!name || !*name) return true;
+    if (is_docker_hex_bridge(name) || is_virtual_iface_text(name)) return true;
+    if (!strcmp(name, "lo") || !strcmp(name, "Meta")) return true;
+    if (!strncmp(name, "bridge", 6) || !strncmp(name, "utun", 4) ||
+        !strncmp(name, "awdl", 4) || !strncmp(name, "llw", 3) ||
+        !strncmp(name, "anpi", 4) || !strncmp(name, "feth", 4) ||
+        !strncmp(name, "ipsec", 5) || !strncmp(name, "gif", 3) ||
+        !strncmp(name, "stf", 3) || !strncmp(name, "tun", 3) ||
+        !strncmp(name, "tap", 3) || !strncmp(name, "wg", 2) ||
+        !strncmp(name, "zt", 2) || !strncmp(name, "dummy", 5) ||
+        !strncmp(name, "sit", 3) || !strncmp(name, "gre", 3) ||
+        !strncmp(name, "ip6tnl", 6) || !strncmp(name, "xfrm", 4) ||
+        !strncmp(name, "ifb", 3) || !strncmp(name, "meta", 4)) {
+        return true;
+    }
+    if (!strncmp(name, "ap", 2) && isdigit((unsigned char)name[2])) return true;
+    return false;
+}
+
+static bool is_wan_iface_name(const char *name)
+{
+    if (!name || !*name) return false;
+    return !strncmp(name, "wan", 3) || !strncmp(name, "wwan", 4) ||
+           !strncmp(name, "ppp", 3) || !strncmp(name, "rmnet", 5) ||
+           !strncmp(name, "ccmni", 5) || !strncmp(name, "wwp", 3);
+}
+
+int ipc_iface_rank(const ipc_iface_t *iface, int *subrank_out)
+{
+    if (subrank_out) *subrank_out = 50;
+    if (!iface || !iface->name[0]) return 9;
+
+    const char *name = iface->name;
+    const char *kind = iface->kind;
+    char inferred[16] = "";
+    if (!kind[0]) {
+        if (is_wan_iface_name(name)) ipc_strlcpy(inferred, "wan", sizeof(inferred));
+        else if (is_virtual_iface_name(name) || is_virtual_iface_text(iface->description))
+            ipc_strlcpy(inferred, "virtual", sizeof(inferred));
+        else if (!strcmp(name, "br-lan") || !strcmp(name, "br0") || !strcmp(name, "lan"))
+            ipc_strlcpy(inferred, "bridge", sizeof(inferred));
+        else if (!strncmp(name, "wl", 2) || ipc_strcasestr(name, "wi-fi") ||
+                 ipc_strcasestr(name, "wlan") || strstr(name, "无线"))
+            ipc_strlcpy(inferred, "wifi", sizeof(inferred));
+        else if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2) ||
+                 ipc_strcasestr(name, "ethernet") || strstr(name, "以太网"))
+            ipc_strlcpy(inferred, "ethernet", sizeof(inferred));
+        else
+            ipc_strlcpy(inferred, "other", sizeof(inferred));
+        kind = inferred;
+    }
+
+    if (!strcmp(kind, "wan")) return 9;
+    if (!strcmp(kind, "virtual")) return 8;
+
+    bool is_apipa = !strncmp(iface->address, "169.254.", 8);
+    bool active = iface->has_carrier && !is_apipa;
+
+    if (subrank_out) {
+        static const char *const pref[] = {
+            "br-lan", "eth0", "eno1", "enp0s3", "en0", "br0", "lan", "wlan0", NULL
+        };
+        int sr = 50;
+        for (int i = 0; pref[i]; i++) {
+            if (!strcmp(name, pref[i])) { sr = i + 1; break; }
+        }
+        *subrank_out = sr;
+    }
+
+    /* OpenWrt / router physical LAN bridge br-lan stays #1 ahead of WAN eth0 */
+    if (!strcmp(kind, "bridge") && !strcmp(name, "br-lan") && active) {
+        if (subrank_out) *subrank_out = 0;
+        return 0;
+    }
+    if (!strcmp(kind, "ethernet")) return active ? 0 : 4;
+    if (!strcmp(kind, "bridge"))   return active ? 1 : 4;
+    if (!strcmp(kind, "wifi"))     return active ? 2 : 5;
+    return active ? 3 : 5;
+}
+
+static int iface_rank_cmp(const void *a, const void *b)
 {
     const ipc_iface_t *ia = (const ipc_iface_t *)a;
     const ipc_iface_t *ib = (const ipc_iface_t *)b;
+    int sa = 0, sb = 0;
+    int ra = ipc_iface_rank(ia, &sa);
+    int rb = ipc_iface_rank(ib, &sb);
+    if (ra != rb) return (ra < rb) ? -1 : 1;
+    if (sa != sb) return (sa < sb) ? -1 : 1;
     return strcmp(ia->name, ib->name);
 }
 
@@ -87,6 +219,10 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
         if (!item.name[0] && aa->AdapterName) {
             ipc_strlcpy(item.name, aa->AdapterName, sizeof(item.name));
         }
+        if (aa->Description) {
+            WideCharToMultiByte(CP_UTF8, 0, aa->Description, -1,
+                                item.description, (int)sizeof(item.description), NULL, NULL);
+        }
         ipc_strlcpy(item.address, ip_str, sizeof(item.address));
         uint32_t mask_h = (prefix_len <= 0) ? 0U :
                           (prefix_len >= 32 ? 0xFFFFFFFFU : (~0U << (32 - prefix_len)));
@@ -100,11 +236,29 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
             ipc_format_mac_bytes(aa->PhysicalAddress, item.mac);
         }
         item.ifindex = (uint32_t)aa->IfIndex;
+        item.has_carrier = true;
+        if (is_virtual_iface_name(item.name) || is_virtual_iface_text(item.description) ||
+            aa->IfType == IF_TYPE_TUNNEL || aa->IfType == IF_TYPE_PROP_VIRTUAL) {
+            ipc_strlcpy(item.kind, "virtual", sizeof(item.kind));
+        } else if (aa->IfType == IF_TYPE_PPP || is_wan_iface_name(item.name)) {
+            ipc_strlcpy(item.kind, "wan", sizeof(item.kind));
+        } else if (aa->IfType == IF_TYPE_IEEE80211 ||
+                   ipc_strcasestr(item.name, "wi-fi") || ipc_strcasestr(item.name, "wlan") ||
+                   strstr(item.name, "无线") ||
+                   ipc_strcasestr(item.description, "wi-fi") ||
+                   ipc_strcasestr(item.description, "wireless") ||
+                   ipc_strcasestr(item.description, "802.11")) {
+            ipc_strlcpy(item.kind, "wifi", sizeof(item.kind));
+        } else if (aa->IfType == IF_TYPE_ETHERNET_CSMACD || aa->IfType == IF_TYPE_GIGABITETHERNET) {
+            ipc_strlcpy(item.kind, "ethernet", sizeof(item.kind));
+        } else {
+            ipc_strlcpy(item.kind, "other", sizeof(item.kind));
+        }
         out[count++] = item;
     }
 
     free(addrs);
-    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_rank_cmp);
     return count;
 }
 
@@ -168,6 +322,39 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
             calc_broadcast(item.address, item.netmask, item.broadcast);
         }
         item.ifindex = (uint32_t)if_nametoindex(ifa->ifa_name);
+        item.has_carrier = (ifa->ifa_flags & IFF_RUNNING) != 0;
+        if (is_wan_iface_name(item.name)) {
+            ipc_strlcpy(item.kind, "wan", sizeof(item.kind));
+        } else if (is_virtual_iface_name(item.name)) {
+            ipc_strlcpy(item.kind, "virtual", sizeof(item.kind));
+        } else {
+            int mfd = socket(AF_INET, SOCK_DGRAM, 0);
+            bool media_ok = false;
+            if (mfd >= 0) {
+                struct ifmediareq ifmr;
+                memset(&ifmr, 0, sizeof(ifmr));
+                ipc_strlcpy(ifmr.ifm_name, item.name, sizeof(ifmr.ifm_name));
+                if (ioctl(mfd, SIOCGIFMEDIA, &ifmr) == 0) {
+                    int mtype = IFM_TYPE(ifmr.ifm_active);
+                    if (mtype == 0) mtype = IFM_TYPE(ifmr.ifm_current);
+                    if (mtype == IFM_IEEE80211) {
+                        ipc_strlcpy(item.kind, "wifi", sizeof(item.kind));
+                        media_ok = true;
+                    } else if (mtype == IFM_ETHER) {
+                        ipc_strlcpy(item.kind, "ethernet", sizeof(item.kind));
+                        media_ok = true;
+                    }
+                    if (ifmr.ifm_status & IFM_AVALID) {
+                        item.has_carrier = (ifmr.ifm_status & IFM_ACTIVE) != 0;
+                    }
+                }
+                close(mfd);
+            }
+            if (!media_ok) {
+                ipc_strlcpy(item.kind, !strncmp(item.name, "en", 2) ? "ethernet" : "other",
+                            sizeof(item.kind));
+            }
+        }
         out[count++] = item;
     }
 
@@ -186,7 +373,7 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
     }
 
     freeifaddrs(ifas);
-    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_rank_cmp);
     return count;
 }
 
@@ -258,6 +445,74 @@ static void read_iface_mac(const char *iface, char out[18])
     fclose(fp);
 }
 
+static bool linux_is_physical_dev(const char *iface)
+{
+    if (!iface || !*iface) return false;
+    char dev_link[160], resolved[PATH_MAX];
+    snprintf(dev_link, sizeof(dev_link), "/sys/class/net/%s/device", iface);
+    if (realpath(dev_link, resolved) && !strstr(resolved, "/virtual/")) return true;
+    /* Support VLAN sub-interfaces such as eth0.100 / enp3s0.20 */
+    const char *dot = strchr(iface, '.');
+    if (dot && dot > iface && (size_t)(dot - iface) < 64) {
+        char base[64];
+        size_t bl = (size_t)(dot - iface);
+        memcpy(base, iface, bl);
+        base[bl] = '\0';
+        snprintf(dev_link, sizeof(dev_link), "/sys/class/net/%s/device", base);
+        if (realpath(dev_link, resolved) && !strstr(resolved, "/virtual/")) return true;
+    }
+    return false;
+}
+
+static bool linux_is_wireless(const char *iface)
+{
+    char p1[160], p2[160];
+    struct stat st;
+    snprintf(p1, sizeof(p1), "/sys/class/net/%s/wireless", iface);
+    snprintf(p2, sizeof(p2), "/sys/class/net/%s/phy80211", iface);
+    return (stat(p1, &st) == 0) || (stat(p2, &st) == 0);
+}
+
+static bool linux_is_bridge(const char *iface)
+{
+    char p[160];
+    struct stat st;
+    snprintf(p, sizeof(p), "/sys/class/net/%s/bridge", iface);
+    return stat(p, &st) == 0;
+}
+
+static bool linux_bridge_has_physical_port(const char *iface)
+{
+    char p[160];
+    snprintf(p, sizeof(p), "/sys/class/net/%s/brif", iface);
+    DIR *d = opendir(p);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (linux_is_physical_dev(de->d_name)) { found = true; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool linux_has_carrier(const char *iface, short flags)
+{
+    char p[160];
+    snprintf(p, sizeof(p), "/sys/class/net/%s/carrier", iface);
+    FILE *fp = fopen(p, "r");
+    if (fp) {
+        int val = -1;
+        if (fscanf(fp, "%d", &val) == 1) {
+            fclose(fp);
+            return val > 0;
+        }
+        fclose(fp);
+    }
+    return (flags & IFF_RUNNING) != 0;
+}
+
 bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz)
 {
     memset(out, 0, sizeof(*out));
@@ -291,6 +546,22 @@ bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t
     ipc_strlcpy(out->name, name, sizeof(out->name));
     read_iface_mac(name, out->mac);
     out->ifindex = (uint32_t)if_nametoindex(name);
+    out->has_carrier = linux_has_carrier(name, flags);
+
+    if (is_wan_iface_name(name)) {
+        ipc_strlcpy(out->kind, "wan", sizeof(out->kind));
+    } else if (is_virtual_iface_name(name)) {
+        ipc_strlcpy(out->kind, "virtual", sizeof(out->kind));
+    } else if (linux_is_bridge(name)) {
+        ipc_strlcpy(out->kind, linux_bridge_has_physical_port(name) ? "bridge" : "virtual",
+                    sizeof(out->kind));
+    } else if (linux_is_wireless(name) || !strncmp(name, "wl", 2)) {
+        ipc_strlcpy(out->kind, "wifi", sizeof(out->kind));
+    } else if (linux_is_physical_dev(name)) {
+        ipc_strlcpy(out->kind, "ethernet", sizeof(out->kind));
+    } else {
+        ipc_strlcpy(out->kind, "virtual", sizeof(out->kind));
+    }
     return true;
 }
 
@@ -308,35 +579,11 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
         }
     }
     closedir(dir);
-    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_rank_cmp);
     return count;
 }
 
 #endif /* _WIN32 */
-
-static int iface_rank(const char *name, int *subrank)
-{
-    static const char *const preferred[] = { "eth0", "en0", "eno1", "enp0s3", "br0", "br-lan", "lan", NULL };
-    *subrank = 0;
-    for (int i = 0; preferred[i]; i++) {
-        if (!strcmp(name, preferred[i])) { *subrank = i; return 0; }
-    }
-    if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2) ||
-        ipc_strcasestr(name, "ethernet") || strstr(name, "以太网")) return 1;
-    if (!strncmp(name, "br", 2) && strncmp(name, "bridge", 6) != 0) return 2;
-    if (!strncmp(name, "wl", 2) || ipc_strcasestr(name, "wi-fi") ||
-        ipc_strcasestr(name, "wlan") || strstr(name, "无线")) return 3;
-    if (!strncmp(name, "docker", 6) || !strncmp(name, "veth", 4) || !strncmp(name, "virbr", 5) ||
-        !strncmp(name, "cni", 3) || !strncmp(name, "flannel", 7) || !strncmp(name, "tailscale", 9) ||
-        !strncmp(name, "utun", 4) || !strncmp(name, "awdl", 4) || !strncmp(name, "llw", 3) ||
-        !strncmp(name, "bridge", 6) || !strncmp(name, "ap", 2) ||
-        !strncmp(name, "tun", 3) || !strncmp(name, "tap", 3) || !strncmp(name, "wg", 2) ||
-        !strncmp(name, "zt", 2) || ipc_strcasestr(name, "vmware") || ipc_strcasestr(name, "virtual") ||
-        ipc_strcasestr(name, "vethernet") || ipc_strcasestr(name, "hyper-v") ||
-        ipc_strcasestr(name, "wsl") || ipc_strcasestr(name, "loopback")) return 8;
-    if (!strncmp(name, "wan", 3) || !strncmp(name, "wwan", 4) || !strncmp(name, "ppp", 3)) return 9;
-    return 5;
-}
 
 bool ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, size_t err_sz)
 {
@@ -349,19 +596,8 @@ bool ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, si
         if (err) ipc_strlcpy(err, "no UP, non-loopback interface with an IPv4 address was found", err_sz);
         return false;
     }
-    size_t best = 0;
-    int best_sub = 0;
-    int best_r = iface_rank(list[0].name, &best_sub);
-    for (size_t i = 1; i < n; i++) {
-        int sub = 0;
-        int r = iface_rank(list[i].name, &sub);
-        if (r < best_r || (r == best_r && (sub < best_sub || (sub == best_sub && strcmp(list[i].name, list[best].name) < 0)))) {
-            best = i;
-            best_r = r;
-            best_sub = sub;
-        }
-    }
-    *out = list[best];
+    /* list[] is already sorted by iface_rank_cmp (Wired > Physical Bridge > Wi-Fi > Virtual) */
+    *out = list[0];
     return true;
 }
 

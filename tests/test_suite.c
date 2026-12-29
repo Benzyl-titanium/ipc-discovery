@@ -543,6 +543,63 @@ static void test_dns_ptr_and_hostname_heuristics(void)
     EXPECT(rcode == 3, "DNS NXDOMAIN rcode == 3");
 }
 
+static void test_iface_ranking(void)
+{
+    ipc_iface_t wired = {0}, wifi = {0}, docker_br = {0}, compose_br = {0},
+                openwrt_br = {0}, win_wsl = {0}, apipa_eth = {0}, mac_usb_eth = {0}, mac_wifi = {0};
+
+    ipc_strlcpy(wired.name, "enp0s31f6", sizeof(wired.name));
+    ipc_strlcpy(wired.address, "192.168.1.10", sizeof(wired.address));
+    ipc_strlcpy(wired.kind, "ethernet", sizeof(wired.kind));
+    wired.has_carrier = true;
+
+    ipc_strlcpy(wifi.name, "wlan0", sizeof(wifi.name));
+    ipc_strlcpy(wifi.address, "192.168.1.11", sizeof(wifi.address));
+    ipc_strlcpy(wifi.kind, "wifi", sizeof(wifi.kind));
+    wifi.has_carrier = true;
+
+    ipc_strlcpy(docker_br.name, "docker0", sizeof(docker_br.name));
+    ipc_strlcpy(docker_br.address, "10.250.0.1", sizeof(docker_br.address));
+    docker_br.has_carrier = true;
+
+    ipc_strlcpy(compose_br.name, "br-25692e649ea5", sizeof(compose_br.name));
+    ipc_strlcpy(compose_br.address, "10.250.1.1", sizeof(compose_br.address));
+    compose_br.has_carrier = false;
+
+    ipc_strlcpy(openwrt_br.name, "br-lan", sizeof(openwrt_br.name));
+    ipc_strlcpy(openwrt_br.address, "192.168.1.1", sizeof(openwrt_br.address));
+    ipc_strlcpy(openwrt_br.kind, "bridge", sizeof(openwrt_br.kind));
+    openwrt_br.has_carrier = true;
+
+    ipc_strlcpy(win_wsl.name, "vEthernet (WSL)", sizeof(win_wsl.name));
+    ipc_strlcpy(win_wsl.address, "172.24.0.1", sizeof(win_wsl.address));
+    win_wsl.has_carrier = true;
+
+    ipc_strlcpy(apipa_eth.name, "eth0", sizeof(apipa_eth.name));
+    ipc_strlcpy(apipa_eth.address, "169.254.10.20", sizeof(apipa_eth.address));
+    ipc_strlcpy(apipa_eth.kind, "ethernet", sizeof(apipa_eth.kind));
+    apipa_eth.has_carrier = true;
+
+    ipc_strlcpy(mac_usb_eth.name, "en5", sizeof(mac_usb_eth.name));
+    ipc_strlcpy(mac_usb_eth.address, "192.168.1.30", sizeof(mac_usb_eth.address));
+    ipc_strlcpy(mac_usb_eth.kind, "ethernet", sizeof(mac_usb_eth.kind));
+    mac_usb_eth.has_carrier = true;
+
+    ipc_strlcpy(mac_wifi.name, "en0", sizeof(mac_wifi.name));
+    ipc_strlcpy(mac_wifi.address, "192.168.1.31", sizeof(mac_wifi.address));
+    ipc_strlcpy(mac_wifi.kind, "wifi", sizeof(mac_wifi.kind));
+    mac_wifi.has_carrier = true;
+
+    int s_br = 0, s_eth = 0;
+    EXPECT(ipc_iface_rank(&wired, &s_eth) < ipc_iface_rank(&wifi, NULL), "wired Ethernet ranks above Wi-Fi");
+    EXPECT(ipc_iface_rank(&wifi, NULL) < ipc_iface_rank(&compose_br, NULL), "Wi-Fi ranks above Docker br-xxxx bridge");
+    EXPECT(ipc_iface_rank(&wifi, NULL) < ipc_iface_rank(&docker_br, NULL), "Wi-Fi ranks above docker0");
+    EXPECT(ipc_iface_rank(&wifi, NULL) < ipc_iface_rank(&win_wsl, NULL), "Wi-Fi ranks above Windows vEthernet (WSL)");
+    EXPECT(ipc_iface_rank(&wifi, NULL) < ipc_iface_rank(&apipa_eth, NULL), "active Wi-Fi ranks above 169.254 APIPA Ethernet");
+    EXPECT(ipc_iface_rank(&mac_usb_eth, NULL) < ipc_iface_rank(&mac_wifi, NULL), "macOS USB Ethernet en5 ranks above Wi-Fi en0");
+    EXPECT(ipc_iface_rank(&openwrt_br, &s_br) == 0 && s_br < s_eth, "OpenWrt br-lan stays #1 ahead of WAN eth");
+}
+
 int main(void)
 {
     test_util_and_json();
@@ -552,6 +609,7 @@ int main(void)
     test_malformed_and_fuzz_inputs();
     test_cache_merge_and_l3_parsers();
     test_dns_ptr_and_hostname_heuristics();
+    test_iface_ranking();
 
     printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
