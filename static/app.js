@@ -233,20 +233,35 @@
     els.warningsBanner.classList.remove('hidden');
   }
 
+  function netmaskToPrefix(netmask) {
+    if (!netmask) return -1;
+    const maskParts = String(netmask).split('.').map(Number);
+    if (maskParts.length !== 4 || maskParts.some(function (n) { return isNaN(n) || n < 0 || n > 255; })) {
+      return -1;
+    }
+    let prefix = 0;
+    let zeroSeen = false;
+    for (let i = 0; i < 4; i++) {
+      for (let b = 7; b >= 0; b--) {
+        if ((maskParts[i] >> b) & 1) {
+          if (zeroSeen) return -1;
+          prefix++;
+        } else {
+          zeroSeen = true;
+        }
+      }
+    }
+    return prefix;
+  }
+
   function subnetCidrFromIface(address, netmask) {
     if (!address || !netmask) return '';
     const ipParts = String(address).split('.').map(Number);
     const maskParts = String(netmask).split('.').map(Number);
-    if (ipParts.length !== 4 || maskParts.length !== 4) return '';
+    const prefix = netmaskToPrefix(netmask);
+    if (ipParts.length !== 4 || maskParts.length !== 4 || prefix < 0) return '';
     if (ipParts.some(isNaN) || maskParts.some(isNaN)) return '';
 
-    let prefix = 0;
-    for (let i = 0; i < 4; i++) {
-      let m = maskParts[i];
-      for (let b = 7; b >= 0; b--) {
-        if ((m >> b) & 1) prefix++;
-      }
-    }
     // Cap large interface masks (e.g. /16) to /24 around interface IP so preset stays <= /22 limit
     const effPrefix = prefix < 22 ? 24 : prefix;
     const effMask = effPrefix === 24 ? [255, 255, 255, 0] : maskParts;
@@ -373,7 +388,7 @@
       const defKindTag = defObj && kindLabelMap[defObj.kind] ? ' · ' + kindLabelMap[defObj.kind] : '';
 
       els.ifaceSelect.textContent = '';
-      const autoLabel = defName ? '自动选择 (当前推荐: ' + defName + defKindTag + ')' : '自动选择网卡';
+      const autoLabel = defName ? '自动选择 (推荐: ' + defName + defKindTag + ')' : '自动选择网卡';
       els.ifaceSelect.appendChild(el('option', { value: '' }, autoLabel));
 
       els.l3PresetSelect.textContent = '';
@@ -382,14 +397,14 @@
       const seenCidrs = {};
       interfaces.forEach(function (iface) {
         const kTag = kindLabelMap[iface.kind] ? ' [' + kindLabelMap[iface.kind] + ']' : '';
-        let label = iface.name + kTag + ' — ' + iface.address + ' / ' + iface.netmask;
+        const prefix = netmaskToPrefix(iface.netmask);
+        const ipCidr = prefix >= 0 ? iface.address + '/' + prefix : iface.address;
+        const label = iface.name + kTag + ' ' + ipCidr;
+        const optAttrs = { value: iface.name };
         if (iface.description && iface.description !== iface.name) {
-          const shortDesc = iface.description.length > 36
-            ? iface.description.slice(0, 35) + '…'
-            : iface.description;
-          label += ' (' + shortDesc + ')';
+          optAttrs.title = iface.description;
         }
-        els.ifaceSelect.appendChild(el('option', { value: iface.name }, label));
+        els.ifaceSelect.appendChild(el('option', optAttrs, label));
 
         const cidr = subnetCidrFromIface(iface.address, iface.netmask);
         if (cidr && !seenCidrs[cidr]) {

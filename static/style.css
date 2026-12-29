@@ -212,6 +212,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .control-label {
@@ -224,6 +226,8 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .form-select,
@@ -236,15 +240,18 @@ body {
   color: var(--text);
   font-size: 13.5px;
   outline: none;
+  max-width: 100%;
+  min-width: 0;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
 .form-select {
-  min-width: 260px;
+  min-width: 210px;
+  text-overflow: ellipsis;
 }
 
 .form-select-sm {
-  min-width: 115px;
+  min-width: 110px;
 }
 
 .form-select:focus,
@@ -291,6 +298,7 @@ body {
 
 .btn-icon {
   width: 36px;
+  flex-shrink: 0;
   padding: 0;
   background: var(--surface-subtle);
   border-color: var(--border-strong);
@@ -541,12 +549,55 @@ body {
   }
 }
 
+@media (max-width: 640px) {
+  .control-card {
+    padding: 12px 14px;
+  }
+  .control-row {
+    gap: 12px;
+  }
+  .control-group {
+    width: 100%;
+  }
+  .iface-picker {
+    width: 100%;
+  }
+  .iface-picker .form-select {
+    flex: 1 1 0;
+    min-width: 0;
+    width: 100%;
+  }
+  .control-group > .form-select {
+    width: 100%;
+    min-width: 0;
+  }
+  .control-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .l3-preset-select,
+  .l3-subnet-input,
+  .l3-gateway-input,
+  .l3-ports-input {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+  .toolbar-right {
+    width: 100%;
+  }
+  .search-input {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  .kv-grid {
+    grid-template-columns: 110px 1fr;
+  }
+}
+
 @media (max-width: 560px) {
   .stats-grid {
     grid-template-columns: 1fr;
-  }
-  .form-select {
-    min-width: 190px;
   }
 }
 
