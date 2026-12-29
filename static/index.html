@@ -19,7 +19,7 @@
         </div>
         <div>
           <h1 class="brand-title">IPC 摄像机发现 <span id="version-badge" class="version-badge">v1.3.0-c</span></h1>
-          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 二层 ARP &amp; DHCP 资产探测</p>
+          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP &amp; LLDP / 二层 ARP &amp; DHCP 资产探测</p>
         </div>
       </div>
 
@@ -31,7 +31,7 @@
 
     <!-- 权限与告警提示区 -->
     <div id="root-hint" class="alert alert-info hidden">
-      <strong>非 root 模式运行中：</strong>五种主动发现协议（ONVIF / 宇视 / 海康 SADP / 大华 DVRIP &amp; DHIP）均可正常工作，二层设备已自动切换为读取内核 <code>/proc/net/arp</code> 邻居表（仅实时原始以太网帧嗅探与 <code>SO_BINDTODEVICE</code> 已跳过）。
+      <strong>非 root 模式运行中：</strong>主动发现协议（ONVIF / 宇视 / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）均可正常工作，二层设备已自动切换为读取内核 <code>/proc/net/arp</code> 邻居表（仅实时原始以太网帧嗅探与 <code>SO_BINDTODEVICE</code> 已跳过）。
     </div>
     <div id="error-banner" class="alert alert-error hidden"></div>
     <div id="warnings-banner" class="alert alert-warning hidden"></div>
@@ -152,7 +152,7 @@
       <div class="stat-card stat-card-camera">
         <div class="stat-label">协议确认摄像机</div>
         <div class="stat-value" id="stat-cameras">0</div>
-        <div class="stat-meta">ONVIF / UNV / SADP / 大华响应</div>
+        <div class="stat-meta">ONVIF / UNV / SADP / 大华 / 雄迈 / NVSS 响应</div>
       </div>
       <div class="stat-card stat-card-candidate">
         <div class="stat-label">二层候选设备</div>
@@ -185,15 +185,15 @@
       </div>
 
       <div class="protocol-legend">
-        <span><strong>来源简写：</strong></span>
-        <span class="proto-tag proto-onvif">ONVIF</span> 标准 WS-Discovery
-        <span class="proto-tag proto-unv">UNV</span> 宇视扩展
-        <span class="proto-tag proto-sadp">SADP</span> 海康威视
-        <span class="proto-tag proto-dahua">DVRIP / DHIP</span> 大华股份
-        <span class="proto-tag proto-xm">XM</span> 雄迈
-        <span class="proto-tag proto-tiandy">NVSS</span> 天地伟业
-        <span class="proto-tag proto-netdev">ESCP / LLDP / Switch</span> 交换机与网络设备
-        <span class="proto-tag proto-l2">ARP / DHCP</span> 二层观察（仅证明二层活跃，不单独作为摄像机凭据）
+        <span class="legend-title"><strong>来源简写：</strong></span>
+        <span class="legend-item"><span class="proto-tag proto-onvif">ONVIF</span>标准 WS-Discovery</span>
+        <span class="legend-item"><span class="proto-tag proto-unv">UNV</span>宇视扩展</span>
+        <span class="legend-item"><span class="proto-tag proto-sadp">SADP</span>海康威视</span>
+        <span class="legend-item"><span class="proto-tag proto-dahua">DVRIP/DHIP</span>大华股份</span>
+        <span class="legend-item"><span class="proto-tag proto-xm">XM</span>雄迈</span>
+        <span class="legend-item"><span class="proto-tag proto-tiandy">NVSS</span>天地伟业</span>
+        <span class="legend-item"><span class="proto-tag proto-netdev">ESCP/LLDP/Switch</span>交换机与网络设备</span>
+        <span class="legend-item"><span class="proto-tag proto-l2">ARP/DHCP</span>二层观察（仅证明二层活跃，不单独作为摄像机凭据）</span>
       </div>
 
       <div class="table-wrapper">

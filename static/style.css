@@ -593,6 +593,10 @@ body {
   .kv-grid {
     grid-template-columns: 110px 1fr;
   }
+  .protocol-legend .legend-item {
+    white-space: normal;
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 560px) {
@@ -725,12 +729,28 @@ body {
   padding: 8px 16px;
   background: var(--surface-subtle);
   border-bottom: 1px solid var(--border);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-muted);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 8px;
+}
+
+.protocol-legend .legend-title {
+  white-space: nowrap;
+}
+
+.protocol-legend .legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.protocol-legend .proto-tag {
+  padding: 1px 5px;
+  font-size: 10.5px;
 }
 
 .table-wrapper {
