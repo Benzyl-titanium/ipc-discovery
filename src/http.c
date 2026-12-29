@@ -453,6 +453,21 @@ static void handle_client_request(client_ctx_t *ctx)
         } else if (!strcmp(raw_target, "/api/clear")) {
             bool ok = ipc_engine_clear(srv->engine, &sb);
             send_json(fd, ok ? 200 : 409, sb.data, false);
+        } else if (!strcmp(raw_target, "/api/probe-device")) {
+            const char *ip = jval_str(jval_get(jbody, "ip"), "");
+            int ports[16];
+            size_t nports = 0;
+            const jval_t *jports = jval_get(jbody, "ports");
+            if (jports && jports->type == J_ARRAY) {
+                for (size_t i = 0; i < jports->u.arr.count && nports < 16; i++) {
+                    bool pok = false;
+                    int pv = jval_as_int(jports->u.arr.items[i], 0, &pok);
+                    if (pok && pv >= 1 && pv <= 65535) ports[nports++] = pv;
+                }
+            }
+            int status_code = 200;
+            ipc_engine_probe_device(srv->engine, ip, nports > 0 ? ports : NULL, nports, &sb, &status_code);
+            send_json(fd, status_code, sb.data, false);
         } else if (!strcmp(raw_target, "/api/service/start")) {
             bool ok = ipc_engine_start(srv->engine, jbody, &sb);
             send_json(fd, ok ? 200 : 400, sb.data, false);

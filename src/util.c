@@ -266,6 +266,7 @@ bool ipc_is_active_camera_protocol(const char *proto)
         "hikvision-sadp",
         "dahua-dvrip",
         "dahua-dhip",
+        "xiongmai-dvrip",
         "hikvision-isapi",
         "uniview-lapi",
         "onvif-http",
@@ -795,6 +796,29 @@ static const struct { const char *prefix; const char *vendor; } BUILTIN_OUIS[] =
     {"f8:4d:fc","Hikvision"},{"fc:9f:fd","Hikvision"},
     /* Prama Hikvision India */
     {"24:b1:05","Prama Hikvision"},{"bc:29:78","Prama Hikvision"},
+    /* Tiandy Technologies (天地伟业) */
+    {"e4:e6:6c","Tiandy"},{"00:1c:b8","Tiandy"},{"60:e8:5b","Tiandy"},
+    /* Hangzhou Xiongmai Technology (雄迈) */
+    {"00:12:12","Xiongmai"},{"00:12:16","Xiongmai"},{"00:12:17","Xiongmai"},
+    {"00:12:41","Xiongmai"},{"00:12:42","Xiongmai"},{"00:12:43","Xiongmai"},
+    {"7c:7a:91","Xiongmai"},{"c0:3d:46","Xiongmai"},
+    /* EZVIZ (萤石) */
+    {"d4:90:9c","EZVIZ"},{"f0:81:73","EZVIZ"},
+    /* TP-Link / VIGI */
+    {"98:da:c4","TP-Link"},{"54:af:97","TP-Link"},{"e4:fa:c4","TP-Link"},
+    {"b0:a7:b9","TP-Link"},{"78:8c:b5","TP-Link"},
+    /* Axis Communications */
+    {"00:40:8c","Axis"},{"ac:cc:8e","Axis"},{"b8:a4:4f","Axis"},
+    /* Hanwha Vision / Wisenet */
+    {"00:09:18","Hanwha"},{"00:16:6c","Hanwha"},{"e4:30:22","Hanwha"},
+    /* Reolink */
+    {"ec:71:db","Reolink"},{"9c:8e:cd","Reolink"},
+    /* Bosch Security */
+    {"00:04:63","Bosch"},{"00:07:5f","Bosch"},
+    /* Kedacom (科达) */
+    {"00:19:94","Kedacom"},{"a4:1f:72","Kedacom"},
+    /* Huawei HoloSens */
+    {"48:46:fb","Huawei"},{"c8:14:51","Huawei"},
     {NULL, NULL}
 };
 
@@ -898,11 +922,12 @@ void ipc_config_to_json(const ipc_config_t *cfg, strbuf_t *sb)
     sb_json_str(sb, cfg->oui_file);
     sb_appendf(sb,
                ",\"enable_onvif\":%s,\"enable_uniview\":%s,\"enable_sadp\":%s,"
-               "\"enable_dahua\":%s,\"directed_broadcast\":%s}",
+               "\"enable_dahua\":%s,\"enable_xiongmai\":%s,\"directed_broadcast\":%s}",
                !cfg->no_onvif ? "true" : "false",
                (!cfg->no_onvif && !cfg->no_uniview) ? "true" : "false",
                !cfg->no_sadp ? "true" : "false",
                !cfg->no_dahua ? "true" : "false",
+               !cfg->no_xiongmai ? "true" : "false",
                !cfg->no_directed_broadcast ? "true" : "false");
 }
 

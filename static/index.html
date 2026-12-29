@@ -18,8 +18,8 @@
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">IPC 摄像机发现 <span id="version-badge" class="version-badge">v1.2.0-c</span></h1>
-          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP / 大华 DVRIP &amp; DHIP / 二层 ARP &amp; DHCP 资产探测</p>
+          <h1 class="brand-title">IPC 摄像机发现 <span id="version-badge" class="version-badge">v1.3.0-c</span></h1>
+          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 二层 ARP &amp; DHCP 资产探测</p>
         </div>
       </div>
 
@@ -124,6 +124,7 @@
           <label class="checkbox-label"><input type="checkbox" id="cfg-uniview" checked> 宇视 Uniview 扩展</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-sadp" checked> 海康 SADP</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-dahua" checked> 大华 DVRIP &amp; DHIP</label>
+          <label class="checkbox-label"><input type="checkbox" id="cfg-xiongmai" checked> 雄迈 UDP/34569</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-directed-bcast" checked> 子网定向广播</label>
         </div>
 
@@ -184,6 +185,7 @@
         <span class="proto-tag proto-unv">UNV</span> 宇视扩展
         <span class="proto-tag proto-sadp">SADP</span> 海康威视
         <span class="proto-tag proto-dahua">DVRIP / DHIP</span> 大华股份
+        <span class="proto-tag proto-xm">XM</span> 雄迈
         <span class="proto-tag proto-l2">ARP / DHCP</span> 二层观察（仅证明二层活跃，不单独作为摄像机凭据）
       </div>
 
@@ -226,7 +228,10 @@
     <div class="modal-dialog">
       <div class="modal-header">
         <h3 id="modal-title">设备详情</h3>
-        <button id="modal-close-btn" class="btn-close" type="button" aria-label="关闭">×</button>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="modal-deep-probe-btn" class="btn btn-outline btn-sm hidden" type="button" title="主动发起未认证 HTTP / ONVIF / RTSP 探测以补全固件、序列号与流端口">深度探测 (HTTP/RTSP)</button>
+          <button id="modal-close-btn" class="btn-close" type="button" aria-label="关闭">×</button>
+        </div>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>

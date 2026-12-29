@@ -20,6 +20,7 @@ typedef enum {
     CMD_SCAN,
     CMD_L3_SCAN,
     CMD_CLEAR,
+    CMD_OBSERVE_DEVICE,
     CMD_STOP
 } cmd_type_t;
 
@@ -33,6 +34,8 @@ typedef struct cmd_node {
     double           wait_sec;
     strvec_t         udp_targets;
     strvec_t         http_targets;
+    /* Single-device observe payload */
+    ipc_device_t    *observed_dev;
 
     /* Ref-counted sync reply */
     pthread_mutex_t  lock;
@@ -67,6 +70,7 @@ static void cmd_node_unref(cmd_node_t *n)
     if (left <= 0) {
         sv_free(&n->udp_targets);
         sv_free(&n->http_targets);
+        ipc_device_free(n->observed_dev);
         sb_free(&n->reply_json);
         pthread_cond_destroy(&n->cond);
         pthread_mutex_destroy(&n->lock);
@@ -229,13 +233,17 @@ static bool apply_config_updates(const ipc_config_t *base, const jval_t *updates
         bool b = jval_as_bool(v, true, &pres);
         if (pres) out->no_dahua = !b;
     }
+    if ((v = jval_get(updates, "enable_xiongmai")) != NULL) {
+        bool b = jval_as_bool(v, true, &pres);
+        if (pres) out->no_xiongmai = !b;
+    }
     if ((v = jval_get(updates, "directed_broadcast")) != NULL) {
         bool b = jval_as_bool(v, true, &pres);
         if (pres) out->no_directed_broadcast = !b;
     }
 
-    if (out->no_onvif && out->no_sadp && out->no_dahua) {
-        ipc_strlcpy(err, "不能同时禁用所有主动发现协议 (ONVIF / SADP / Dahua)", err_sz);
+    if (out->no_onvif && out->no_sadp && out->no_dahua && out->no_xiongmai) {
+        ipc_strlcpy(err, "不能同时禁用所有主动发现协议 (ONVIF / SADP / Dahua / Xiongmai)", err_sz);
         return false;
     }
     return true;
@@ -320,6 +328,9 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
         if (ss.ss_family == AF_INET) {
             struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
             inet_ntop(AF_INET, &sin->sin_addr, src_ip, sizeof(src_ip));
+        } else if (ss.ss_family == AF_INET6) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+            inet_ntop(AF_INET6, &sin6->sin6_addr, src_ip, sizeof(src_ip));
         }
         stats->datagrams_received++;
         ipc_device_t *parsed[16];
@@ -594,6 +605,19 @@ static void *worker_thread_fn(void *arg)
                     cmd_node_reply(cmd, true, "{\"ok\":true}");
                     break;
                 } else if (cmd->type == CMD_STATUS) {
+                    strbuf_t svc_sb, res_sb;
+                    sb_init(&svc_sb); sb_init(&res_sb);
+                    get_service_json(eng, &svc_sb);
+                    ipc_build_result_json(&cache, &iface, &warnings, &stats, &zero_stats,
+                                          0, 0, 0, NULL, 0, NULL, &stats, -1, svc_sb.data, &res_sb);
+                    cmd_node_reply(cmd, true, res_sb.data);
+                    sb_free(&svc_sb); sb_free(&res_sb);
+                } else if (cmd->type == CMD_OBSERVE_DEVICE) {
+                    if (cmd->observed_dev) {
+                        stats.datagrams_received++;
+                        ipc_cache_observe(&cache, cmd->observed_dev);
+                        cmd->observed_dev = NULL;
+                    }
                     strbuf_t svc_sb, res_sb;
                     sb_init(&svc_sb); sb_init(&res_sb);
                     get_service_json(eng, &svc_sb);
@@ -1223,6 +1247,37 @@ bool ipc_engine_clear(ipc_engine_t *eng, strbuf_t *sb)
     cmd_node_t *cmd = cmd_node_new(CMD_CLEAR);
     if (!cmd) { ipc_error_json("内存不足", NULL, sb); return false; }
     return send_cmd_wait(eng, cmd, 10, sb);
+}
+
+bool ipc_engine_probe_device(ipc_engine_t *eng, const char *ip,
+                             const int *ports, size_t nports,
+                             strbuf_t *sb, int *http_status_out)
+{
+    if (!ip || !ipc_is_ipv4(ip)) {
+        sb_append(sb, "{\"ok\":false,\"error\":\"无效的目标 IPv4 地址\"}");
+        if (http_status_out) *http_status_out = 400;
+        return false;
+    }
+    ipc_device_t *dev = ipc_probe_single_ip_ports(ip, ports, nports);
+    if (!dev) {
+        strbuf_t svc_sb; sb_init(&svc_sb);
+        get_service_json(eng, &svc_sb);
+        ipc_error_json("未在指定端口探测到支持的摄像机 HTTP/ONVIF/ISAPI/LAPI 服务", svc_sb.data, sb);
+        sb_free(&svc_sb);
+        if (http_status_out) *http_status_out = 200;
+        return false;
+    }
+    cmd_node_t *cmd = cmd_node_new(CMD_OBSERVE_DEVICE);
+    if (!cmd) {
+        ipc_device_free(dev);
+        ipc_error_json("内存不足", NULL, sb);
+        if (http_status_out) *http_status_out = 500;
+        return false;
+    }
+    cmd->observed_dev = dev;
+    bool ok = send_cmd_wait(eng, cmd, 10, sb);
+    if (http_status_out) *http_status_out = ok ? 200 : 409;
+    return ok;
 }
 
 /* ---------------- Standalone CLI One-Shot Mode ---------------- */

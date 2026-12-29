@@ -237,6 +237,12 @@ void ipc_build_rtsp_hints(const ipc_device_t *dev, strvec_t *hints)
         snprintf(url, sizeof(url), "%s/unicast/c1/s0/live", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/unicast/c1/s1/live", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/media/video1", base); sv_add_unique(hints, url);
+    } else if (str_contains_ci(mfg, "tiandy")) {
+        snprintf(url, sizeof(url), "%s/1", base); sv_add_unique(hints, url);
+        snprintf(url, sizeof(url), "%s/2", base); sv_add_unique(hints, url);
+    } else if (str_contains_ci(mfg, "xiongmai") || sv_contains(&dev->protocols, "xiongmai-dvrip")) {
+        snprintf(url, sizeof(url), "%s/user=admin&password=&channel=1&stream=0.sdp", base); sv_add_unique(hints, url);
+        snprintf(url, sizeof(url), "%s/user=admin&password=&channel=1&stream=1.sdp", base); sv_add_unique(hints, url);
     } else {
         snprintf(url, sizeof(url), "%s/", base); sv_add_unique(hints, url);
     }

@@ -11,6 +11,7 @@
     'dahua-dvrip': { label: 'DVRIP', cls: 'proto-dahua' },
     'dahua-dhip': { label: 'DHIP', cls: 'proto-dahua' },
     'dahua-http': { label: 'DH-HTTP', cls: 'proto-dahua' },
+    'xiongmai-dvrip': { label: 'XM', cls: 'proto-xm' },
     'arp': { label: 'ARP', cls: 'proto-l2' },
     'dhcp': { label: 'DHCP', cls: 'proto-l2' }
   };
@@ -68,6 +69,7 @@
     cfgUniview: document.getElementById('cfg-uniview'),
     cfgSadp: document.getElementById('cfg-sadp'),
     cfgDahua: document.getElementById('cfg-dahua'),
+    cfgXiongmai: document.getElementById('cfg-xiongmai'),
     cfgDirectedBcast: document.getElementById('cfg-directed-bcast'),
 
     statTotal: document.getElementById('stat-total'),
@@ -99,6 +101,7 @@
     detailModal: document.getElementById('detail-modal'),
     modalTitle: document.getElementById('modal-title'),
     modalBody: document.getElementById('modal-body'),
+    modalDeepProbeBtn: document.getElementById('modal-deep-probe-btn'),
     modalCloseBtn: document.getElementById('modal-close-btn')
   };
 
@@ -328,6 +331,7 @@
     els.cfgUniview.disabled = !cfg.enable_onvif;
     els.cfgSadp.checked = Boolean(cfg.enable_sadp);
     els.cfgDahua.checked = Boolean(cfg.enable_dahua);
+    if (els.cfgXiongmai) els.cfgXiongmai.checked = cfg.enable_xiongmai !== false;
     els.cfgDirectedBcast.checked = Boolean(cfg.directed_broadcast);
   }
 
@@ -602,6 +606,17 @@
     els.modalTitle.textContent = '设备详情 — ' + (device.ip || device.mac || '未知地址');
     els.modalBody.textContent = '';
 
+    if (els.modalDeepProbeBtn) {
+      if (device.ip && state.running) {
+        els.modalDeepProbeBtn.classList.remove('hidden');
+        els.modalDeepProbeBtn.disabled = false;
+        els.modalDeepProbeBtn.textContent = '深度探测 (HTTP/RTSP)';
+        els.modalDeepProbeBtn.dataset.ip = device.ip;
+      } else {
+        els.modalDeepProbeBtn.classList.add('hidden');
+      }
+    }
+
     const capturedRtsp = Array.isArray(device.rtsp_urls) ? device.rtsp_urls : [];
     const hintRtsp = Array.isArray(device.rtsp_url_hints) ? device.rtsp_url_hints : [];
 
@@ -817,6 +832,7 @@
       enable_uniview: els.cfgUniview.checked,
       enable_sadp: els.cfgSadp.checked,
       enable_dahua: els.cfgDahua.checked,
+      enable_xiongmai: els.cfgXiongmai ? els.cfgXiongmai.checked : true,
       directed_broadcast: els.cfgDirectedBcast.checked
     };
     state.busy = true;
@@ -986,6 +1002,32 @@
     els.exportJsonBtn.addEventListener('click', exportJson);
 
     els.modalCloseBtn.addEventListener('click', closeModal);
+    if (els.modalDeepProbeBtn) {
+      els.modalDeepProbeBtn.addEventListener('click', async function () {
+        const targetIp = els.modalDeepProbeBtn.dataset.ip;
+        if (!targetIp || state.busy) return;
+        els.modalDeepProbeBtn.disabled = true;
+        els.modalDeepProbeBtn.textContent = '探测中...';
+        try {
+          const res = await apiRequest('/api/probe-device', {
+            method: 'POST',
+            body: { ip: targetIp, ports: [80, 8080, 8000] }
+          });
+          if (res && res.ok) {
+            applyResultPayload(res);
+            const updated = state.devices.find(function (d) { return d.ip === targetIp; });
+            if (updated) openDeviceModal(updated);
+          } else {
+            showError((res && res.error) || '未探测到 HTTP/RTSP 详情');
+          }
+        } catch (err) {
+          showError('深度探测失败：' + err.message);
+        } finally {
+          els.modalDeepProbeBtn.disabled = false;
+          els.modalDeepProbeBtn.textContent = '深度探测 (HTTP/RTSP)';
+        }
+      });
+    }
     els.detailModal.addEventListener('click', function (e) {
       if (e.target === els.detailModal) closeModal();
     });

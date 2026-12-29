@@ -1366,3 +1366,24 @@ size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_i
     sv_free(&cands);
     return ctx.out_count;
 }
+
+ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports)
+{
+    if (!ip || !ipc_is_ipv4(ip)) return NULL;
+    static const int default_ports[] = { 80, 8080, 8000 };
+    if (!ports || nports == 0) {
+        ports = default_ports;
+        nports = sizeof(default_ports) / sizeof(default_ports[0]);
+    }
+    oui_db_t oui_db;
+    oui_db_init(&oui_db, NULL);
+    uint64_t now_ms = ipc_now_ms();
+    ipc_device_t *found = NULL;
+    for (size_t i = 0; i < nports; i++) {
+        if (ports[i] < 1 || ports[i] > 65535) continue;
+        found = probe_single_http_endpoint(ip, ports[i], now_ms, &oui_db);
+        if (found) break;
+    }
+    oui_db_free(&oui_db);
+    return found;
+}

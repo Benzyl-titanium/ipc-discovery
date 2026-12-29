@@ -273,6 +273,40 @@ static int make_udp_socket(const char *iface, const char *local_ip, uint16_t por
     return fd;
 }
 
+static int make_sadp6_socket(const char *iface)
+{
+    unsigned int ifidx = if_nametoindex(iface);
+    if (ifidx == 0) return -1;
+    int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return -1;
+    int one = 1, hops = 1, loop = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifidx, sizeof(ifidx));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
+
+    struct sockaddr_in6 sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_port = htons(SADP_PORT);
+    sa.sin6_addr = in6addr_any;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct ipv6_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    inet_pton(AF_INET6, SADP_IPV6_GROUP, &mreq.ipv6mr_multiaddr);
+    mreq.ipv6mr_interface = ifidx;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        close(fd);
+        return -1;
+    }
+    set_nonblock_cloexec(fd);
+    return fd;
+}
+
 static int make_layer2_socket(const char *iface, int *err_no)
 {
     int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
@@ -315,8 +349,10 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
     memset(socks, 0, sizeof(*socks));
     socks->onvif_fd = -1;
     socks->sadp_fd = -1;
+    socks->sadp6_fd = -1;
     socks->dvrip_fd = -1;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
+    socks->xiongmai_fd = -1;
     socks->layer2_fd = -1;
 
     if (!ipc_select_interface(cfg->interface, iface_out, err, err_sz)) {
@@ -349,6 +385,11 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
             snprintf(msg, sizeof(msg), "SADP listener UDP/%d could not be opened: %s",
                      SADP_PORT, serr);
             ipc_warning_once(warnings, msg);
+        }
+        int fd6 = make_sadp6_socket(iface_out->name);
+        if (fd6 >= 0) {
+            socks->sadp6_fd = fd6;
+            add_sock_entry(socks, fd6, "sadp6", false);
         }
     }
 
@@ -383,6 +424,15 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
         }
     }
 
+    if (!cfg->no_xiongmai) {
+        int xfd = make_udp_socket(iface_out->name, iface_out->address, XIONGMAI_PORT,
+                                  true, true, NULL, warnings, serr, sizeof(serr));
+        if (xfd >= 0) {
+            socks->xiongmai_fd = xfd;
+            add_sock_entry(socks, xfd, "xiongmai", false);
+        }
+    }
+
     int l2_err = 0;
     int l2fd = make_layer2_socket(iface_out->name, &l2_err);
     if (l2fd >= 0) {
@@ -414,7 +464,7 @@ void ipc_close_sockets(ipc_sockset_t *socks)
         }
     }
     socks->count = 0;
-    socks->onvif_fd = socks->sadp_fd = socks->dvrip_fd = socks->layer2_fd = -1;
+    socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd = socks->xiongmai_fd = socks->layer2_fd = -1;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
 }
 
@@ -498,6 +548,15 @@ void ipc_build_probes(ipc_probes_t *p)
     write_le32(p->dhip + 24, blen);
     memcpy(p->dhip + DHIP_HEADER_SIZE, dhip_body, blen);
     p->dhip_len = DHIP_HEADER_SIZE + blen;
+
+    /* Xiongmai / NetSurveillance IPSEARCH_REQ (20-byte header, msg_id=0x05fa=1530) */
+    static const uint8_t xm_bytes[20] = {
+        0xff,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00, 0x00,0x00,0xfa,0x05,
+        0x00,0x00,0x00,0x00
+    };
+    memcpy(p->xiongmai, xm_bytes, 20);
+    p->xiongmai_len = 20;
 }
 
 int ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t port,
@@ -549,6 +608,28 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
     if (socks->sadp_fd >= 0) {
         sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp, probes->sadp_len,
                                         WS_DISCOVERY_GROUP, SADP_PORT, "SADP multicast", warnings);
+    }
+    if (socks->sadp6_fd >= 0) {
+        struct sockaddr_in6 dst6;
+        memset(&dst6, 0, sizeof(dst6));
+        dst6.sin6_family = AF_INET6;
+        dst6.sin6_port = htons(SADP_PORT);
+        dst6.sin6_scope_id = if_nametoindex(iface->name);
+        if (inet_pton(AF_INET6, SADP_IPV6_GROUP, &dst6.sin6_addr) == 1) {
+            if (sendto(socks->sadp6_fd, probes->sadp, probes->sadp_len, 0,
+                       (struct sockaddr *)&dst6, sizeof(dst6)) >= 0) {
+                sent++;
+            }
+        }
+    }
+    if (socks->xiongmai_fd >= 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->xiongmai_fd, probes->xiongmai, probes->xiongmai_len,
+                                        "255.255.255.255", XIONGMAI_PORT, "Xiongmai broadcast", warnings);
+        if (!cfg->no_directed_broadcast && iface->broadcast[0] &&
+            strcmp(iface->broadcast, "255.255.255.255") != 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->xiongmai_fd, probes->xiongmai, probes->xiongmai_len,
+                                            iface->broadcast, XIONGMAI_PORT, "Xiongmai directed broadcast", warnings);
+        }
     }
     if (socks->dvrip_fd >= 0) {
         sent += (uint64_t)ipc_sendto_nb(socks->dvrip_fd, probes->dvrip, probes->dvrip_len,

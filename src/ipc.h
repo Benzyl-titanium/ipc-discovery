@@ -8,15 +8,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IPC_VERSION              "1.2.0-c"
+#define IPC_VERSION              "1.3.0-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
 #define SADP_PORT                37020
+#define SADP_IPV6_GROUP          "ff02::c"
 #define DAHUA_DVRIP_PORT         5050
 #define DAHUA_DVRIP_SOURCE_PORT  5051
 #define DAHUA_DHIP_GROUP         "239.255.255.251"
 #define DHIP_HEADER_SIZE         32
+#define XIONGMAI_PORT            34569
 
 #define DEFAULT_OUI_PATH         "/etc/ipc-discovery/oui-camera.txt"
 #define MAX_SOCKET_DRAIN         256
@@ -132,6 +134,7 @@ typedef struct {
     bool   no_uniview;
     bool   no_sadp;
     bool   no_dahua;
+    bool   no_xiongmai;
     bool   no_directed_broadcast;
 } ipc_config_t;
 
@@ -202,6 +205,8 @@ typedef struct {
     size_t  dvrip_len;
     uint8_t dhip[128];
     size_t  dhip_len;
+    uint8_t xiongmai[20];
+    size_t  xiongmai_len;
 } ipc_probes_t;
 
 /* Socket set */
@@ -216,8 +221,10 @@ typedef struct {
     size_t           count;
     int              onvif_fd;
     int              sadp_fd;
+    int              sadp6_fd;
     int              dvrip_fd;
     int              dhip_fds[3];
+    int              xiongmai_fd;
     int              layer2_fd;
 } ipc_sockset_t;
 
@@ -335,6 +342,7 @@ uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_
 size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
                                  const strvec_t *skip_ips, ipc_device_t **out_list,
                                  size_t max_out, int max_workers);
+ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports);
 
 /* ---------- engine.c ---------- */
 ipc_engine_t *ipc_engine_create(const ipc_config_t *initial_cfg);
@@ -352,6 +360,9 @@ bool          ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
                                  bool temp_route, const char *gateway, bool temp_ip,
                                  strbuf_t *sb, int *http_status_out);
 bool          ipc_engine_clear(ipc_engine_t *eng, strbuf_t *sb);
+bool          ipc_engine_probe_device(ipc_engine_t *eng, const char *ip,
+                                      const int *ports, size_t nports,
+                                      strbuf_t *sb, int *http_status_out);
 int           ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
                                   const char *gateway, bool no_temp_route,
                                   double timeout_sec, bool json_out, bool pretty);

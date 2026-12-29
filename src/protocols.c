@@ -772,6 +772,83 @@ static size_t parse_onvif_xml(const char *xml, size_t len, const char *source_ip
     return ctx.count;
 }
 
+/* ---------------- Xiongmai / NetSurveillance UDP/34569 Parser ---------------- */
+
+static void parse_xm_ipv4(const char *raw, char out[46])
+{
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+    if (ipc_is_ipv4(raw)) {
+        if (strcmp(raw, "0.0.0.0") != 0) ipc_strlcpy(out, raw, 46);
+        return;
+    }
+    if (!strncasecmp(raw, "0x", 2)) {
+        unsigned long v = strtoul(raw + 2, NULL, 16);
+        if (v != 0 && v <= 0xFFFFFFFFUL) {
+            uint8_t b[4] = {
+                (uint8_t)(v & 0xFF),
+                (uint8_t)((v >> 8) & 0xFF),
+                (uint8_t)((v >> 16) & 0xFF),
+                (uint8_t)((v >> 24) & 0xFF)
+            };
+            packed_ipv4(b, out);
+        }
+    }
+}
+
+static size_t parse_xiongmai_udp(const uint8_t *payload, size_t len, const char *source_ip,
+                                 uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || len <= 20 || payload[0] != 0xff) return 0;
+    uint16_t msg_id = rd_le16(payload + 14);
+    if (msg_id != 1531 && msg_id != 0x05fb) return 0;
+    uint32_t jlen = rd_le32(payload + 16);
+    size_t avail = len - 20;
+    if (jlen == 0 || jlen > avail) jlen = (uint32_t)avail;
+    while (jlen > 0 && (payload[20 + jlen - 1] == 0 || payload[20 + jlen - 1] == '\n' || payload[20 + jlen - 1] == '\r'))
+        jlen--;
+    if (jlen < 2) return 0;
+
+    jval_t *root = json_parse((const char *)(payload + 20), jlen);
+    if (!root || root->type != J_OBJECT) { json_free(root); return 0; }
+
+    const jval_t *nc = jval_get(root, "NetWork.NetCommon");
+    if (!nc || nc->type != J_OBJECT) nc = root;
+
+    char ip[46] = "", mask[46] = "", gw[46] = "", mac[18] = "";
+    parse_xm_ipv4(jval_str(jval_get(nc, "HostIP"), ""), ip);
+    if (!ip[0] && source_ip && ipc_is_ipv4(source_ip)) ipc_strlcpy(ip, source_ip, sizeof(ip));
+    parse_xm_ipv4(jval_str(jval_get(nc, "Submask"), ""), mask);
+    parse_xm_ipv4(jval_str(jval_get(nc, "GateWay"), ""), gw);
+    ipc_normalize_mac(jval_str(jval_get(nc, "MAC"), ""), mac);
+    const char *sn = jval_str(jval_get(nc, "SN"), "");
+    if (!ip[0] && !mac[0] && !sn[0]) { json_free(root); return 0; }
+
+    ipc_device_t *dev = ipc_device_new("xiongmai-dvrip", source_ip, now_ms);
+    if (!dev) { json_free(root); return 0; }
+    ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+    ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+    ipc_strlcpy(dev->subnet_mask, mask, sizeof(dev->subnet_mask));
+    ipc_strlcpy(dev->gateway, gw, sizeof(dev->gateway));
+    ipc_strlcpy(dev->manufacturer, "Xiongmai", sizeof(dev->manufacturer));
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+    ipc_strlcpy(dev->model, jval_str(jval_get(nc, "DeviceModel"), ""), sizeof(dev->model));
+    ipc_strlcpy(dev->name, jval_str(jval_get(nc, "HostName"), ""), sizeof(dev->name));
+    ipc_strlcpy(dev->serial, sn, sizeof(dev->serial));
+    ipc_strlcpy(dev->firmware, jval_str(jval_get(nc, "BuildDate"), ""), sizeof(dev->firmware));
+
+    bool ok = false;
+    int hp = jval_as_int(jval_get(nc, "HttpPort"), 0, &ok);
+    if (ok && hp > 0) dev->http_port = hp;
+    int cp = jval_as_int(jval_get(nc, "TCPPort"), 0, &ok);
+    if (ok && cp > 0) dev->command_port = cp;
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+
+    json_free(root);
+    out_list[0] = dev;
+    return 1;
+}
+
 /* ---------------- UDP Entry Point ---------------- */
 
 size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
@@ -783,6 +860,9 @@ size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *sou
     if (n > 0) return n;
 
     n = parse_dahua_dhip(payload, len, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    n = parse_xiongmai_udp(payload, len, source_ip, now_ms, out_list, max_out);
     if (n > 0) return n;
 
     /* Skip leading whitespace; ignore non-XML payloads quickly */

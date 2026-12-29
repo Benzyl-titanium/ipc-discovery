@@ -81,6 +81,7 @@ static void print_usage(const char *prog)
         "  --no-uniview              仅禁用 Uniview 广播扩展\n"
         "  --no-sadp                 禁用海康 SADP 发现\n"
         "  --no-dahua                禁用大华 DVRIP 与 DHIP 发现\n"
+        "  --no-xiongmai             禁用雄迈 UDP/34569 发现\n"
         "  --no-directed-broadcast   禁用子网定向广播\n\n"
         "CLI One-Shot Options:\n"
         "  --list-interfaces         列出可用 IPv4 网卡并退出\n"
@@ -107,6 +108,7 @@ enum {
     OPT_NO_UNIVIEW,
     OPT_NO_SADP,
     OPT_NO_DAHUA,
+    OPT_NO_XIONGMAI,
     OPT_NO_DIRECTED_BCAST,
     OPT_NO_AUTOSTART,
     OPT_STATIC_DIR,
@@ -178,6 +180,7 @@ int main(int argc, char **argv)
         { "no-uniview",            no_argument,       NULL, OPT_NO_UNIVIEW },
         { "no-sadp",               no_argument,       NULL, OPT_NO_SADP },
         { "no-dahua",              no_argument,       NULL, OPT_NO_DAHUA },
+        { "no-xiongmai",           no_argument,       NULL, OPT_NO_XIONGMAI },
         { "no-directed-broadcast", no_argument,       NULL, OPT_NO_DIRECTED_BCAST },
         { "no-autostart",          no_argument,       NULL, OPT_NO_AUTOSTART },
         { "static-dir",            required_argument, NULL, OPT_STATIC_DIR },
@@ -215,6 +218,7 @@ int main(int argc, char **argv)
             case OPT_NO_UNIVIEW: cfg.no_uniview = true; break;
             case OPT_NO_SADP: cfg.no_sadp = true; break;
             case OPT_NO_DAHUA: cfg.no_dahua = true; break;
+            case OPT_NO_XIONGMAI: cfg.no_xiongmai = true; break;
             case OPT_NO_DIRECTED_BCAST: cfg.no_directed_broadcast = true; break;
             case OPT_NO_AUTOSTART: no_autostart = true; break;
             case OPT_STATIC_DIR: ipc_strlcpy(static_arg, optarg, sizeof(static_arg)); break;
@@ -271,7 +275,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "error: --cache-ttl 必须大于或等于 --online-window\n");
         return 2;
     }
-    if (cfg.no_onvif && cfg.no_sadp && cfg.no_dahua) {
+    if (cfg.no_onvif && cfg.no_sadp && cfg.no_dahua && cfg.no_xiongmai) {
         fprintf(stderr, "error: 不能同时禁用所有主动发现协议\n");
         return 2;
     }
