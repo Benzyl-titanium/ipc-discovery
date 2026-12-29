@@ -357,9 +357,18 @@ int           ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
                                   double timeout_sec, bool json_out, bool pretty);
 
 /* ---------- http.c ---------- */
+typedef struct {
+    const char *host;
+    int         port;
+    const char *static_dir;
+    const char *basic_auth;        /* optional "user:pass" */
+    bool        access_log;
+    bool        readonly_mode;
+    bool        disable_temp_route;
+} ipc_http_opts_t;
+
 typedef struct ipc_http_server ipc_http_server_t;
-ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engine,
-                                  const char *static_dir, bool access_log,
+ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *engine,
                                   char *err, size_t err_sz);
 void               ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag);
 void               ipc_http_close(ipc_http_server_t *srv);

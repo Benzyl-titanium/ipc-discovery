@@ -16,6 +16,7 @@ start_service() {
 	local enabled host port interface probe_interval scan_wait retries
 	local online_window cache_ttl max_entries oui_file
 	local onvif uniview sadp dahua directed_broadcast autostart
+	local auth readonly disable_temp_route
 
 	config_load ipc-discovery-web
 	config_get_bool enabled main enabled 1
@@ -37,6 +38,9 @@ start_service() {
 	config_get_bool dahua main dahua 1
 	config_get_bool directed_broadcast main directed_broadcast 1
 	config_get_bool autostart main autostart 1
+	config_get auth main auth ""
+	config_get_bool readonly main readonly 0
+	config_get_bool disable_temp_route main disable_temp_route 0
 
 	procd_open_instance
 	procd_set_param command "$PROG" \
@@ -57,6 +61,9 @@ start_service() {
 	[ "$dahua" -eq 1 ] || procd_append_param command --no-dahua
 	[ "$directed_broadcast" -eq 1 ] || procd_append_param command --no-directed-broadcast
 	[ "$autostart" -eq 1 ] || procd_append_param command --no-autostart
+	[ -n "$auth" ] && procd_append_param command --auth "$auth"
+	[ "$readonly" -eq 1 ] && procd_append_param command --readonly
+	[ "$disable_temp_route" -eq 1 ] && procd_append_param command --disable-temp-route
 
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1

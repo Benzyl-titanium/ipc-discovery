@@ -26,7 +26,10 @@ struct ipc_http_server {
     int            listen_fd;
     ipc_engine_t  *engine;
     char           static_dir[PATH_MAX];
+    char           expected_auth[512]; /* "Basic <base64>" if auth enabled */
     bool           access_log;
+    bool           readonly_mode;
+    bool           disable_temp_route;
     pthread_mutex_t active_lock;
     int            active_clients;
 };
@@ -57,6 +60,7 @@ static const char *status_text(int code)
     switch (code) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
@@ -65,6 +69,97 @@ static const char *status_text(int code)
         case 500: return "Internal Server Error";
         default:  return "Error";
     }
+}
+
+static size_t base64_encode(const uint8_t *in, size_t len, char *out, size_t out_sz)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t w = 0;
+    for (size_t i = 0; i < len && w + 4 < out_sz; i += 3) {
+        uint32_t v = ((uint32_t)in[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)in[i + 2];
+        out[w++] = tbl[(v >> 18) & 0x3F];
+        out[w++] = tbl[(v >> 12) & 0x3F];
+        out[w++] = (i + 1 < len) ? tbl[(v >> 6) & 0x3F] : '=';
+        out[w++] = (i + 2 < len) ? tbl[v & 0x3F] : '=';
+    }
+    if (w < out_sz) out[w] = '\0';
+    return w;
+}
+
+static bool ct_str_eq(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    size_t maxl = la > lb ? la : lb;
+    unsigned char diff = (unsigned char)(la ^ lb);
+    for (size_t i = 0; i < maxl; i++) {
+        unsigned char ca = (i < la) ? (unsigned char)a[i] : 0;
+        unsigned char cb = (i < lb) ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static bool get_http_header(const char *buf, const char *hdr_end, const char *name,
+                            char *out, size_t out_sz)
+{
+    if (out && out_sz > 0) out[0] = '\0';
+    size_t nlen = strlen(name);
+    const char *p = buf;
+    while (p < hdr_end) {
+        const char *eol = memchr(p, '\n', (size_t)(hdr_end - p));
+        size_t llen = eol ? (size_t)(eol - p) : (size_t)(hdr_end - p);
+        if (llen > 0 && p[llen - 1] == '\r') llen--;
+        if (llen > nlen + 1 && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
+            const char *val = p + nlen + 1;
+            size_t vlen = llen - (nlen + 1);
+            if (vlen >= out_sz) vlen = out_sz - 1;
+            memcpy(out, val, vlen);
+            out[vlen] = '\0';
+            ipc_trim(out);
+            return true;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return false;
+}
+
+static void send_unauthorized(int fd, bool head_only)
+{
+    const char *body = "{\"ok\":false,\"error\":\"需要身份认证 (HTTP Basic Auth)\"}";
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 401 Unauthorized\r\n"
+        "Server: IPCDiscoveryWeb/%s\r\n"
+        "WWW-Authenticate: Basic realm=\"IPC Camera Discovery\", charset=\"UTF-8\"\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        IPC_VERSION, strlen(body));
+    if (hlen > 0) write_all(fd, hdr, (size_t)hlen);
+    if (!head_only) write_all(fd, body, strlen(body));
+}
+
+static bool origin_matches_host(const char *origin, const char *host_hdr)
+{
+    if (!origin || !*origin) return true;
+    if (!host_hdr || !*host_hdr) return false;
+    const char *p = strstr(origin, "://");
+    if (!p) return false;
+    p += 3;
+    char ohost[256];
+    size_t n = 0;
+    while (p[n] && p[n] != '/' && p[n] != '?' && p[n] != '#' && n + 1 < sizeof(ohost)) {
+        ohost[n] = p[n];
+        n++;
+    }
+    ohost[n] = '\0';
+    return strcasecmp(ohost, host_hdr) == 0;
 }
 
 static void send_response(int fd, int status, const char *ctype, const char *cache_ctrl,
@@ -269,6 +364,17 @@ static void handle_client_request(client_ctx_t *ctx)
     bool is_head = !strcmp(method, "HEAD");
     bool is_post = !strcmp(method, "POST");
 
+    /* Optional HTTP Basic Authentication */
+    if (srv->expected_auth[0]) {
+        char auth_hdr[512];
+        if (!get_http_header(buf, hdr_end, "Authorization", auth_hdr, sizeof(auth_hdr)) ||
+            !ct_str_eq(auth_hdr, srv->expected_auth)) {
+            send_unauthorized(fd, is_head);
+            free(buf);
+            return;
+        }
+    }
+
     if (is_get || is_head) {
         strbuf_t sb;
         sb_init(&sb);
@@ -295,6 +401,21 @@ static void handle_client_request(client_ctx_t *ctx)
     }
 
     if (is_post) {
+        if (srv->readonly_mode) {
+            send_json_error(fd, 403, "当前服务运行在只读模式 (--readonly)，禁止修改配置或触发扫描", false);
+            free(buf);
+            return;
+        }
+        /* Same-origin CSRF defense for browser POST requests */
+        char origin_hdr[256] = "", host_hdr[256] = "";
+        get_http_header(buf, hdr_end, "Host", host_hdr, sizeof(host_hdr));
+        if (get_http_header(buf, hdr_end, "Origin", origin_hdr, sizeof(origin_hdr)) &&
+            !origin_matches_host(origin_hdr, host_hdr)) {
+            send_json_error(fd, 403, "跨站请求被拒绝 (Origin 与 Host 不匹配)", false);
+            free(buf);
+            return;
+        }
+
         const char *body = buf + hdr_bytes;
         size_t blen = (total > hdr_bytes) ? (total - hdr_bytes) : 0;
         jval_t *jbody = NULL;
@@ -318,9 +439,13 @@ static void handle_client_request(client_ctx_t *ctx)
             if (!subnet || !*subnet) {
                 send_json_error(fd, 400, "必须先指定三层扫描的目标网段（例如 192.168.2.0/24）", false);
             } else {
-                bool temp_route = jval_as_bool(jval_get(jbody, "temp_route"), true, NULL);
+                bool temp_route = srv->disable_temp_route
+                    ? false
+                    : jval_as_bool(jval_get(jbody, "temp_route"), true, NULL);
                 const char *gateway = jval_str(jval_get(jbody, "gateway"), "");
-                bool temp_ip = jval_as_bool(jval_get(jbody, "temp_ip"), true, NULL);
+                bool temp_ip = srv->disable_temp_route
+                    ? false
+                    : jval_as_bool(jval_get(jbody, "temp_ip"), true, NULL);
                 int status_code = 200;
                 ipc_engine_l3_scan(srv->engine, subnet, temp_route, gateway, temp_ip, &sb, &status_code);
                 send_json(fd, status_code, sb.data, false);
@@ -365,10 +490,13 @@ static void *client_thread_fn(void *arg)
     return NULL;
 }
 
-ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engine,
-                                  const char *static_dir, bool access_log,
+ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *engine,
                                   char *err, size_t err_sz)
 {
+    const char *host = (opts && opts->host && *opts->host) ? opts->host : "0.0.0.0";
+    int port = opts ? opts->port : 8080;
+    const char *static_dir = opts ? opts->static_dir : NULL;
+
     char resolved_static[PATH_MAX] = "";
     if (static_dir && *static_dir) {
         if (!realpath(static_dir, resolved_static)) {
@@ -390,7 +518,7 @@ ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engi
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
-    if (!host || !*host || !strcmp(host, "0.0.0.0") || !strcmp(host, "::")) {
+    if (!strcmp(host, "0.0.0.0") || !strcmp(host, "::")) {
         sa.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
         if (err) snprintf(err, err_sz, "无效的监听地址: %s", host);
@@ -415,7 +543,14 @@ ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engi
     srv->listen_fd = lfd;
     srv->engine = engine;
     ipc_strlcpy(srv->static_dir, resolved_static, sizeof(srv->static_dir));
-    srv->access_log = access_log;
+    srv->access_log = opts ? opts->access_log : false;
+    srv->readonly_mode = opts ? opts->readonly_mode : false;
+    srv->disable_temp_route = opts ? opts->disable_temp_route : false;
+    if (opts && opts->basic_auth && opts->basic_auth[0]) {
+        char b64[440];
+        base64_encode((const uint8_t *)opts->basic_auth, strlen(opts->basic_auth), b64, sizeof(b64));
+        snprintf(srv->expected_auth, sizeof(srv->expected_auth), "Basic %s", b64);
+    }
     pthread_mutex_init(&srv->active_lock, NULL);
     return srv;
 }

@@ -9,6 +9,13 @@ EnvironmentFile=-/etc/default/ipc-discovery-web
 ExecStart=/usr/local/bin/ipc-discovery-web
 Restart=on-failure
 RestartSec=5
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/run
 
 [Install]
 WantedBy=multi-user.target

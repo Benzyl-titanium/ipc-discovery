@@ -42,6 +42,12 @@ static int env_int(const char *name, int def)
     return r > 0 ? r : def;
 }
 
+static bool env_bool(const char *name)
+{
+    const char *v = getenv(name);
+    return v && ipc_parse_bool_str(v) == 1;
+}
+
 static bool dir_exists(const char *p)
 {
     struct stat st;
@@ -57,6 +63,9 @@ static void print_usage(const char *prog)
         "  --host ADDR               HTTP 监听地址 (默认: 0.0.0.0, 环境变量 IPC_WEB_HOST)\n"
         "  -p, --port PORT           HTTP 监听端口 (默认: 8080, 环境变量 IPC_WEB_PORT)\n"
         "  --static-dir DIR          覆盖内置静态网页目录路径（默认使用内置单文件资源）\n"
+        "  --auth USER:PASS          启用 Web 与 API 的 HTTP Basic Auth 认证 (环境变量 IPC_WEB_AUTH)\n"
+        "  --readonly                只读模式：禁止通过 Web API 修改配置或触发扫描 (环境变量 IPC_READONLY)\n"
+        "  --disable-temp-route      禁止通过 Web API 创建临时内核路由/辅助 IP (环境变量 IPC_DISABLE_TEMP_ROUTE)\n"
         "  --no-autostart            启动 Web 服务时不自动开启后台扫描引擎\n"
         "  --access-log              打印 HTTP 访问日志\n\n"
         "Discovery Options:\n"
@@ -101,6 +110,9 @@ enum {
     OPT_NO_DIRECTED_BCAST,
     OPT_NO_AUTOSTART,
     OPT_STATIC_DIR,
+    OPT_AUTH,
+    OPT_READONLY,
+    OPT_DISABLE_TEMP_ROUTE,
     OPT_ACCESS_LOG,
     OPT_LIST_IFACES,
     OPT_ONESHOT,
@@ -131,6 +143,10 @@ int main(int argc, char **argv)
     ipc_strlcpy(cfg.oui_file, env_str("IPC_OUI_FILE", DEFAULT_OUI_PATH), sizeof(cfg.oui_file));
 
     char static_arg[PATH_MAX] = "";
+    char basic_auth[256] = "";
+    ipc_strlcpy(basic_auth, env_str("IPC_WEB_AUTH", ""), sizeof(basic_auth));
+    bool readonly_mode = env_bool("IPC_READONLY");
+    bool disable_temp_route = env_bool("IPC_DISABLE_TEMP_ROUTE");
     char subnet[512] = "";
     char gateway[46] = "";
     double timeout_sec = 4.0;
@@ -165,6 +181,9 @@ int main(int argc, char **argv)
         { "no-directed-broadcast", no_argument,       NULL, OPT_NO_DIRECTED_BCAST },
         { "no-autostart",          no_argument,       NULL, OPT_NO_AUTOSTART },
         { "static-dir",            required_argument, NULL, OPT_STATIC_DIR },
+        { "auth",                  required_argument, NULL, OPT_AUTH },
+        { "readonly",              no_argument,       NULL, OPT_READONLY },
+        { "disable-temp-route",    no_argument,       NULL, OPT_DISABLE_TEMP_ROUTE },
         { "access-log",            no_argument,       NULL, OPT_ACCESS_LOG },
         { "list-interfaces",       no_argument,       NULL, OPT_LIST_IFACES },
         { "oneshot",               no_argument,       NULL, OPT_ONESHOT },
@@ -199,6 +218,9 @@ int main(int argc, char **argv)
             case OPT_NO_DIRECTED_BCAST: cfg.no_directed_broadcast = true; break;
             case OPT_NO_AUTOSTART: no_autostart = true; break;
             case OPT_STATIC_DIR: ipc_strlcpy(static_arg, optarg, sizeof(static_arg)); break;
+            case OPT_AUTH: ipc_strlcpy(basic_auth, optarg, sizeof(basic_auth)); break;
+            case OPT_READONLY: readonly_mode = true; break;
+            case OPT_DISABLE_TEMP_ROUTE: disable_temp_route = true; break;
             case OPT_ACCESS_LOG: access_log = true; break;
             case OPT_LIST_IFACES: list_ifaces = true; break;
             case OPT_ONESHOT: oneshot = true; break;
@@ -285,8 +307,22 @@ int main(int argc, char **argv)
                 "二层邻居已自动切换为读取 /proc/net/arp。\n");
     }
 
+    if (basic_auth[0] && !strchr(basic_auth, ':')) {
+        fprintf(stderr, "error: --auth 格式必须为 USER:PASS\n");
+        return 2;
+    }
+
     char herr[256] = "";
-    ipc_http_server_t *httpd = ipc_http_start(host, port, engine, static_dir, access_log, herr, sizeof(herr));
+    ipc_http_opts_t hopts = {
+        .host = host,
+        .port = port,
+        .static_dir = static_dir,
+        .basic_auth = basic_auth,
+        .access_log = access_log,
+        .readonly_mode = readonly_mode,
+        .disable_temp_route = disable_temp_route,
+    };
+    ipc_http_server_t *httpd = ipc_http_start(&hopts, engine, herr, sizeof(herr));
     if (!httpd) {
         fprintf(stderr, "error: %s\n", herr);
         ipc_engine_destroy(engine);
