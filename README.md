@@ -137,13 +137,13 @@ opkg install ./ipc-discovery-web_1.3.0_linux-aarch64.ipk
 .\ipc-discovery-web-v1.3.2-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
-#### macOS（Apple Silicon + Intel 通用单文件，随用随开、免常驻）
+#### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-下载 `ipc-discovery-web-v1.3.2-macos-universal.zip` 解压后：
+按芯片下载 `ipc-discovery-web-v1.3.2-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.3.2-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.3.2-macos-universal
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.3.2-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
