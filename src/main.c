@@ -3,7 +3,6 @@
 #include "ipc.h"
 
 #include <getopt.h>
-#include <libgen.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -49,44 +48,6 @@ static bool dir_exists(const char *p)
     return p && stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static bool find_static_dir(const char *explicit_dir, char out[PATH_MAX])
-{
-    if (explicit_dir && *explicit_dir) {
-        if (dir_exists(explicit_dir)) {
-            ipc_strlcpy(out, explicit_dir, PATH_MAX);
-            return true;
-        }
-        return false;
-    }
-
-    /* Check <exe_dir>/static */
-    char exe_path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (n > 0) {
-        exe_path[n] = '\0';
-        char *dir = dirname(exe_path);
-        char cand[PATH_MAX];
-        snprintf(cand, sizeof(cand), "%s/static", dir);
-        if (dir_exists(cand)) { ipc_strlcpy(out, cand, PATH_MAX); return true; }
-        snprintf(cand, sizeof(cand), "%s/../share/ipc-discovery/static", dir);
-        if (dir_exists(cand)) { ipc_strlcpy(out, cand, PATH_MAX); return true; }
-    }
-
-    static const char *const defaults[] = {
-        "./static",
-        "/usr/share/ipc-discovery/static",
-        "/usr/local/share/ipc-discovery/static",
-        NULL
-    };
-    for (int i = 0; defaults[i]; i++) {
-        if (dir_exists(defaults[i])) {
-            ipc_strlcpy(out, defaults[i], PATH_MAX);
-            return true;
-        }
-    }
-    return false;
-}
-
 static void print_usage(const char *prog)
 {
     printf(
@@ -95,7 +56,7 @@ static void print_usage(const char *prog)
         "Web Server Options:\n"
         "  --host ADDR               HTTP 监听地址 (默认: 0.0.0.0, 环境变量 IPC_WEB_HOST)\n"
         "  -p, --port PORT           HTTP 监听端口 (默认: 8080, 环境变量 IPC_WEB_PORT)\n"
-        "  --static-dir DIR          静态网页文件目录路径\n"
+        "  --static-dir DIR          覆盖内置静态网页目录路径（默认使用内置单文件资源）\n"
         "  --no-autostart            启动 Web 服务时不自动开启后台扫描引擎\n"
         "  --access-log              打印 HTTP 访问日志\n\n"
         "Discovery Options:\n"
@@ -303,10 +264,13 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    char static_dir[PATH_MAX];
-    if (!find_static_dir(static_arg[0] ? static_arg : NULL, static_dir)) {
-        fprintf(stderr, "error: 找不到静态资源目录 (请使用 --static-dir 指定)\n");
-        return 1;
+    char static_dir[PATH_MAX] = "";
+    if (static_arg[0]) {
+        if (!dir_exists(static_arg)) {
+            fprintf(stderr, "error: 找不到指定的静态资源目录: %s\n", static_arg);
+            return 1;
+        }
+        ipc_strlcpy(static_dir, static_arg, sizeof(static_dir));
     }
 
     ipc_engine_t *engine = ipc_engine_create(&cfg);

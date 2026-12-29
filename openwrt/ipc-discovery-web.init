@@ -42,7 +42,6 @@ start_service() {
 	procd_set_param command "$PROG" \
 		--host "$host" \
 		--port "$port" \
-		--static-dir "$STATIC_DIR" \
 		--probe-interval "$probe_interval" \
 		--scan-wait "$scan_wait" \
 		--retries "$retries" \

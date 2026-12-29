@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "ipc.h"
+#include "static_assets.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -126,6 +127,23 @@ static void serve_static(int fd, const char *static_dir, const char *url_path, b
     /* Strict path traversal check */
     if (strstr(rel, "..") != NULL || strchr(rel, '\\') != NULL) {
         send_json_error(fd, 403, "禁止访问该路径", head_only);
+        return;
+    }
+
+    /* Serve embedded assets directly from memory when no external static_dir is configured */
+    if (!static_dir || !*static_dir) {
+        for (size_t i = 0; IPC_EMBEDDED_ASSETS[i].rel_path != NULL; i++) {
+            if (!strcmp(rel, IPC_EMBEDDED_ASSETS[i].rel_path)) {
+                send_response(fd, 200,
+                              IPC_EMBEDDED_ASSETS[i].content_type,
+                              "no-cache",
+                              IPC_EMBEDDED_ASSETS[i].data,
+                              IPC_EMBEDDED_ASSETS[i].len,
+                              head_only);
+                return;
+            }
+        }
+        send_json_error(fd, 404, "页面或资源不存在", head_only);
         return;
     }
 
@@ -351,10 +369,12 @@ ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engi
                                   const char *static_dir, bool access_log,
                                   char *err, size_t err_sz)
 {
-    char resolved_static[PATH_MAX];
-    if (!realpath(static_dir, resolved_static)) {
-        if (err) snprintf(err, err_sz, "找不到静态资源目录: %s", static_dir);
-        return NULL;
+    char resolved_static[PATH_MAX] = "";
+    if (static_dir && *static_dir) {
+        if (!realpath(static_dir, resolved_static)) {
+            if (err) snprintf(err, err_sz, "找不到静态资源目录: %s", static_dir);
+            return NULL;
+        }
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);

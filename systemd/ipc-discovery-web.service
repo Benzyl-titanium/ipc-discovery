@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/ipc-discovery-web
-ExecStart=/usr/local/bin/ipc-discovery-web --static-dir /usr/local/share/ipc-discovery/static
+ExecStart=/usr/local/bin/ipc-discovery-web
 Restart=on-failure
 RestartSec=5
 
