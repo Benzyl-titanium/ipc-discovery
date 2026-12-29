@@ -11,7 +11,7 @@
 
 #define MAX_HTTP_HEADER     16384
 #define MAX_HTTP_BODY       65536
-#define MAX_ACTIVE_CLIENTS  32
+#define MAX_ACTIVE_CLIENTS  64
 
 struct ipc_http_server {
     ipc_sock_t     listen_fd;
@@ -31,14 +31,42 @@ typedef struct {
     char               peer_ip[46];
 } client_ctx_t;
 
+static ptrdiff_t recv_wait(ipc_sock_t fd, void *buf, size_t len, int timeout_ms)
+{
+    for (;;) {
+        ptrdiff_t n = ipc_recv_data(fd, buf, len);
+        if (n >= 0) return n;
+        int e = ipc_sock_errno();
+        if (ipc_sock_is_eintr(e)) continue;
+        if (ipc_sock_is_wouldblock(e)) {
+            ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)fd, .events = POLLIN, .revents = 0 };
+            int rc = ipc_poll(&pfd, 1, timeout_ms);
+            if (rc > 0) continue;
+            if (rc < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
+        }
+        return -1;
+    }
+}
+
 static bool write_all(ipc_sock_t fd, const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
-        ptrdiff_t n = ipc_send_nosig(fd, p + sent, len - sent);
+        size_t chunk = len - sent;
+        if (chunk > 65536) chunk = 65536;
+        ptrdiff_t n = ipc_send_nosig(fd, p + sent, chunk);
         if (n <= 0) {
-            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
+            if (n < 0) {
+                int e = ipc_sock_errno();
+                if (ipc_sock_is_eintr(e)) continue;
+                if (ipc_sock_is_wouldblock(e)) {
+                    ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)fd, .events = POLLOUT, .revents = 0 };
+                    int rc = ipc_poll(&pfd, 1, 5000);
+                    if (rc > 0) continue;
+                    if (rc < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
+                }
+            }
             return false;
         }
         sent += (size_t)n;
@@ -167,7 +195,10 @@ static void send_response(ipc_sock_t fd, int status, const char *ctype, const ch
         "Connection: close\r\n"
         "\r\n",
         status, status_text(status), IPC_VERSION, ctype, body_len, cache_ctrl);
-    if (hlen > 0) write_all(fd, hdr, (size_t)hlen);
+    if (hlen > 0) {
+        size_t hsz = (size_t)hlen < sizeof(hdr) ? (size_t)hlen : sizeof(hdr) - 1;
+        if (!write_all(fd, hdr, hsz)) return;
+    }
     if (!head_only && body && body_len > 0) write_all(fd, body, body_len);
 }
 
@@ -298,6 +329,8 @@ static void handle_client_request(client_ctx_t *ctx)
     ipc_sock_t fd = ctx->cfd;
     ipc_http_server_t *srv = ctx->srv;
 
+    ipc_sock_set_blocking(fd);
+    ipc_sock_set_nodelay(fd);
     ipc_sock_set_timeouts(fd, 10000, 20000);
 
     char *buf = malloc(MAX_HTTP_HEADER + MAX_HTTP_BODY + 1);
@@ -306,11 +339,8 @@ static void handle_client_request(client_ctx_t *ctx)
     size_t total = 0;
     char *hdr_end = NULL;
     while (total < MAX_HTTP_HEADER) {
-        ptrdiff_t n = ipc_recv_data(fd, buf + total, MAX_HTTP_HEADER - total);
-        if (n <= 0) {
-            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
-            break;
-        }
+        ptrdiff_t n = recv_wait(fd, buf + total, MAX_HTTP_HEADER - total, 10000);
+        if (n <= 0) break;
         total += (size_t)n;
         buf[total] = '\0';
         hdr_end = strstr(buf, "\r\n\r\n");
@@ -348,11 +378,8 @@ static void handle_client_request(client_ctx_t *ctx)
 
     size_t need_total = hdr_bytes + (size_t)content_len;
     while (total < need_total) {
-        ptrdiff_t n = ipc_recv_data(fd, buf + total, need_total - total);
-        if (n <= 0) {
-            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
-            break;
-        }
+        ptrdiff_t n = recv_wait(fd, buf + total, need_total - total, 10000);
+        if (n <= 0) break;
         total += (size_t)n;
     }
     buf[total] = '\0';
@@ -512,6 +539,16 @@ static void *client_thread_fn(void *arg)
 {
     client_ctx_t *ctx = (client_ctx_t *)arg;
     handle_client_request(ctx);
+
+    /* Graceful half-close so peer finishes reading static assets before socket teardown */
+    ipc_sock_shutdown_write(ctx->cfd);
+    ipc_pollfd_t dpfd = { .fd = (SOCKET_CAST)ctx->cfd, .events = POLLIN, .revents = 0 };
+    char drain[256];
+    for (int i = 0; i < 4; i++) {
+        int rc = ipc_poll(&dpfd, 1, 50);
+        if (rc <= 0) break;
+        if (ipc_recv_data(ctx->cfd, drain, sizeof(drain)) <= 0) break;
+    }
     ipc_close_sock(ctx->cfd);
 
     ipc_http_server_t *srv = ctx->srv;
@@ -572,7 +609,7 @@ ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *eng
         ipc_close_sock(lfd);
         return NULL;
     }
-    if (listen((SOCKET_CAST)lfd, 32) != 0) {
+    if (listen((SOCKET_CAST)lfd, 64) != 0) {
         if (err) snprintf(err, err_sz, "listen(): %s", ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
         ipc_close_sock(lfd);
         return NULL;
@@ -617,6 +654,8 @@ void ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag)
                 break;
             }
             ipc_sock_set_cloexec(cfd);
+            ipc_sock_set_blocking(cfd);
+            ipc_sock_set_nodelay(cfd);
 
             ipc_mutex_lock(&srv->active_lock);
             if (srv->active_clients >= MAX_ACTIVE_CLIENTS) {

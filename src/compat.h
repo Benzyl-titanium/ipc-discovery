@@ -113,6 +113,23 @@ static inline void ipc_sock_set_nonblock(ipc_sock_t s)
     ioctlsocket((SOCKET)s, FIONBIO, &nb);
 }
 
+static inline void ipc_sock_set_blocking(ipc_sock_t s)
+{
+    u_long nb = 0;
+    ioctlsocket((SOCKET)s, FIONBIO, &nb);
+}
+
+static inline void ipc_sock_set_nodelay(ipc_sock_t s)
+{
+    int one = 1;
+    (void)setsockopt((SOCKET)s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+}
+
+static inline void ipc_sock_shutdown_write(ipc_sock_t s)
+{
+    if (IPC_SOCK_VALID(s)) (void)shutdown((SOCKET)s, SD_SEND);
+}
+
 static inline void ipc_sock_set_cloexec(ipc_sock_t s)
 {
     (void)s;
@@ -381,6 +398,7 @@ static inline char *ipc_strtok_r(char *s, const char *delim, char **saveptr)
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -446,6 +464,23 @@ static inline void ipc_sock_set_nonblock(ipc_sock_t s)
 {
     int fl = fcntl(s, F_GETFL, 0);
     if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+}
+
+static inline void ipc_sock_set_blocking(ipc_sock_t s)
+{
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
+}
+
+static inline void ipc_sock_set_nodelay(ipc_sock_t s)
+{
+    int one = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+static inline void ipc_sock_shutdown_write(ipc_sock_t s)
+{
+    if (s >= 0) (void)shutdown(s, SHUT_WR);
 }
 
 static inline void ipc_sock_set_cloexec(ipc_sock_t s)

@@ -78,7 +78,26 @@ jobs:
               st, raw = req("POST", "/api/scan/cancel", {}, origin=f"http://127.0.0.1:{port}"); assert st == 200
               # Embedded static UI & path traversal checks
               st, raw = req("GET", "/"); assert st == 200 and b"IPC" in raw
+              st, raw_css = req("GET", "/style.css"); assert st == 200 and len(raw_css) > 1000
+              st, raw_js = req("GET", "/app.js"); assert st == 200 and len(raw_js) > 1000
               st, _ = req("GET", "/../Makefile"); assert st == 403
+              # Delayed-send & concurrent refresh stress check for /style.css (guards Winsock2/BSD inherited non-blocking accept bug)
+              import concurrent.futures, socket
+              def fetch_delayed_css(_):
+                  s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                  time.sleep(0.05)
+                  s.sendall(f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_hdr}\r\n\r\n".encode())
+                  chunks = []
+                  while True:
+                      d = s.recv(65536)
+                      if not d: break
+                      chunks.append(d)
+                  s.close()
+                  resp = b"".join(chunks)
+                  hdr, _, body = resp.partition(b"\r\n\r\n")
+                  assert b"200 OK" in hdr and b"text/css" in hdr and body == raw_css, f"bad css resp: {hdr[:120]}"
+              with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+                  list(ex.map(fetch_delayed_css, range(24)))
               # API checks
               st, raw = req("GET", "/api/interfaces"); assert st == 200 and json.loads(raw)["ok"]
               st, raw = req("GET", "/api/config"); assert st == 200 and json.loads(raw)["ok"]
