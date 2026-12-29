@@ -1114,9 +1114,11 @@ ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t 
         if (blen < 240 || bootp[0] != 1 || bootp[1] != 1 || bootp[2] != 6) return NULL;
         if (memcmp(bootp + 236, "\x63\x82\x53\x63", 4) != 0) return NULL;
 
-        /* Parse DHCP options */
+        /* Parse DHCP options (Discover=1 and Request=3) */
         int msg_type = -1;
         char req_ip[46] = "";
+        char dhcp_host[129] = "";
+        char dhcp_vendor[129] = "";
         size_t p = 240;
         while (p < blen) {
             uint8_t code = bootp[p++];
@@ -1125,11 +1127,32 @@ ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t 
             if (p >= blen) break;
             uint8_t olen = bootp[p++];
             if (p + olen > blen) break;
-            if (code == 53 && olen == 1) msg_type = bootp[p];
-            else if (code == 50 && olen == 4) packed_ipv4(bootp + p, req_ip);
+            if (code == 53 && olen == 1) {
+                msg_type = bootp[p];
+            } else if (code == 50 && olen == 4) {
+                packed_ipv4(bootp + p, req_ip);
+            } else if (code == 12 && olen > 0) { /* Host Name */
+                size_t w = 0;
+                for (size_t i = 0; i < olen && w + 1 < sizeof(dhcp_host); i++) {
+                    unsigned char ch = bootp[p + i];
+                    if (ch == '\0') break;
+                    if (ch >= 0x20 && ch <= 0x7E) dhcp_host[w++] = (char)ch;
+                }
+                dhcp_host[w] = '\0';
+                ipc_trim(dhcp_host);
+            } else if (code == 60 && olen > 0) { /* Vendor Class Identifier */
+                size_t w = 0;
+                for (size_t i = 0; i < olen && w + 1 < sizeof(dhcp_vendor); i++) {
+                    unsigned char ch = bootp[p + i];
+                    if (ch == '\0') break;
+                    if (ch >= 0x20 && ch <= 0x7E) dhcp_vendor[w++] = (char)ch;
+                }
+                dhcp_vendor[w] = '\0';
+                ipc_trim(dhcp_vendor);
+            }
             p += olen;
         }
-        if (msg_type != 1) return NULL; /* DHCP Discover only */
+        if (msg_type != 1 && msg_type != 3) return NULL; /* DHCP Discover / Request */
 
         char mac[18], cip[46];
         ipc_format_mac_bytes(bootp + 28, mac);
@@ -1142,6 +1165,30 @@ ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t 
         ipc_strlcpy(dev->ip, cip, sizeof(dev->ip));
         ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
         dev->dhcp = 1;
+        if (dhcp_host[0]) {
+            ipc_strlcpy(dev->name, dhcp_host, sizeof(dev->name));
+            if (ipc_hostname_looks_like_model(dhcp_host)) {
+                ipc_strlcpy(dev->model, dhcp_host, sizeof(dev->model));
+            }
+        }
+        if (dhcp_vendor[0]) {
+            static const struct { const char *kw; const char *vendor; } dhcp_vendors[] = {
+                {"tp-link", "TP-Link"}, {"tplink", "TP-Link"}, {"tl-sg", "TP-Link"},
+                {"hikvision", "Hikvision"}, {"dahua", "Dahua"}, {"uniview", "Uniview"},
+                {"tiandy", "Tiandy"}, {"xiongmai", "Xiongmai"},
+                {"huawei", "Huawei"}, {"h3c", "H3C"}, {"ruijie", "Ruijie"},
+                {"cisco", "Cisco"}, {"mikrotik", "MikroTik"}, {"ubiquiti", "Ubiquiti"},
+                {"ubnt", "Ubiquiti"}, {"netgear", "Netgear"}, {"d-link", "D-Link"},
+                {"axis", "Axis"}, {"reolink", "Reolink"}, {NULL, NULL}
+            };
+            for (int i = 0; dhcp_vendors[i].kw; i++) {
+                if (ipc_strcasestr(dhcp_vendor, dhcp_vendors[i].kw)) {
+                    ipc_strlcpy(dev->manufacturer, dhcp_vendors[i].vendor, sizeof(dev->manufacturer));
+                    ipc_strlcpy(dev->manufacturer_source, "dhcp-vendor", sizeof(dev->manufacturer_source));
+                    break;
+                }
+            }
+        }
         if (proto_out) *proto_out = "dhcp";
         return dev;
     }

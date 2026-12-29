@@ -1182,6 +1182,446 @@ static bool extract_html_title(const char *html, char *out, size_t out_sz)
     return out[0] != '\0';
 }
 
+/* ---------------- LAN Hostname / Reverse DNS PTR Resolver ---------------- */
+
+static void normalize_lan_hostname(const char *raw, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+
+    char tmp[256];
+    ipc_strlcpy(tmp, raw, sizeof(tmp));
+    ipc_trim(tmp);
+    size_t n = strlen(tmp);
+    while (n > 0 && tmp[n - 1] == '.') tmp[--n] = '\0';
+    if (n == 0) return;
+
+    static const char *const suffixes[] = {
+        ".home.arpa", ".localdomain", ".localnet", ".internal",
+        ".lan", ".local", ".home", ".corp", ".arpa", NULL
+    };
+    for (int i = 0; suffixes[i]; i++) {
+        size_t sl = strlen(suffixes[i]);
+        if (n > sl && !strcasecmp(tmp + n - sl, suffixes[i])) {
+            tmp[n - sl] = '\0';
+            n -= sl;
+            break;
+        }
+    }
+    if (n == 0 || !strcmp(tmp, "*") || ipc_is_ipv4(tmp)) return;
+
+    bool has_alpha = false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)tmp[i];
+        if (isalpha(ch)) has_alpha = true;
+        if (!(isalnum(ch) || ch == '-' || ch == '_' || ch == '.')) return;
+    }
+    if (!has_alpha) return;
+    ipc_strlcpy(out, tmp, out_sz);
+}
+
+bool ipc_hostname_looks_like_model(const char *host)
+{
+    if (!host || !*host) return false;
+    size_t n = strlen(host);
+    if (n < 3 || n > 63 || ipc_is_ipv4(host)) return false;
+
+    static const char *const generic_exact[] = {
+        "localhost", "unknown", "gateway", "router", "switch", "modem",
+        "openwrt", "immortalwrt", "kwrt", "lede", "archlinux", "ubuntu",
+        "debian", "fedora", "windows", "raspberrypi", NULL
+    };
+    for (int i = 0; generic_exact[i]; i++) {
+        if (!strcasecmp(host, generic_exact[i])) return false;
+    }
+    static const char *const client_prefixes[] = {
+        "desktop-", "laptop-", "win-", "pc-", "iphone", "ipad",
+        "android", "galaxy", "redmi", "xiaomi", "honor-", "oppo",
+        "vivo", "macbook", "imac", "minipc", NULL
+    };
+    for (int i = 0; client_prefixes[i]; i++) {
+        if (!strncasecmp(host, client_prefixes[i], strlen(client_prefixes[i]))) return false;
+    }
+
+    bool has_alpha = false, has_digit = false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)host[i];
+        if (isalpha(ch)) has_alpha = true;
+        else if (isdigit(ch)) has_digit = true;
+        else if (ch != '-' && ch != '_' && ch != '.') return false;
+    }
+    return has_alpha && has_digit;
+}
+
+static bool dns_read_name(const uint8_t *pkt, size_t len, size_t pos,
+                          char *out, size_t out_sz, size_t *next_pos_out)
+{
+    size_t cur = pos;
+    size_t end_pos = 0;
+    bool jumped = false;
+    int jumps = 0;
+    size_t w = 0;
+    if (out && out_sz > 0) out[0] = '\0';
+
+    while (cur < len) {
+        uint8_t b = pkt[cur];
+        if (b == 0) {
+            cur++;
+            if (!jumped) end_pos = cur;
+            if (out && out_sz > 0) out[w] = '\0';
+            if (next_pos_out) *next_pos_out = end_pos;
+            return true;
+        }
+        if ((b & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) return false;
+            if (++jumps > 16) return false;
+            size_t ptr = (size_t)(((b & 0x3F) << 8) | pkt[cur + 1]);
+            if (ptr >= len) return false;
+            if (!jumped) {
+                end_pos = cur + 2;
+                jumped = true;
+            }
+            cur = ptr;
+            continue;
+        }
+        if ((b & 0xC0) != 0) return false; /* reserved label type */
+        cur++;
+        if (cur + b > len) return false;
+        if (out && out_sz > 0) {
+            if (w > 0 && w + 1 < out_sz) out[w++] = '.';
+            for (size_t i = 0; i < b && w + 1 < out_sz; i++) {
+                out[w++] = (char)pkt[cur + i];
+            }
+        }
+        cur += b;
+    }
+    return false;
+}
+
+bool ipc_parse_dns_ptr_reply(const uint8_t *pkt, size_t len, uint16_t txid,
+                             char *host_out, size_t host_sz, int *rcode_out)
+{
+    if (host_out && host_sz > 0) host_out[0] = '\0';
+    if (rcode_out) *rcode_out = -1;
+    if (!pkt || len < 12) return false;
+
+    uint16_t rx_id = (uint16_t)((pkt[0] << 8) | pkt[1]);
+    uint16_t flags = (uint16_t)((pkt[2] << 8) | pkt[3]);
+    uint16_t qdcount = (uint16_t)((pkt[4] << 8) | pkt[5]);
+    uint16_t ancount = (uint16_t)((pkt[6] << 8) | pkt[7]);
+
+    if (rx_id != txid || (flags & 0x8000) == 0) return false;
+    int rcode = (int)(flags & 0x0F);
+    if (rcode_out) *rcode_out = rcode;
+    if (rcode != 0 || ancount == 0) return false;
+
+    size_t pos = 12;
+    for (uint16_t q = 0; q < qdcount; q++) {
+        if (!dns_read_name(pkt, len, pos, NULL, 0, &pos)) return false;
+        if (pos + 4 > len) return false;
+        pos += 4;
+    }
+
+    for (uint16_t a = 0; a < ancount; a++) {
+        if (!dns_read_name(pkt, len, pos, NULL, 0, &pos)) return false;
+        if (pos + 10 > len) return false;
+        uint16_t rtype = (uint16_t)((pkt[pos] << 8) | pkt[pos + 1]);
+        uint16_t rclass = (uint16_t)((pkt[pos + 2] << 8) | pkt[pos + 3]);
+        uint16_t rdlen = (uint16_t)((pkt[pos + 8] << 8) | pkt[pos + 9]);
+        pos += 10;
+        if (pos + rdlen > len) return false;
+        if (rtype == 12 && rclass == 1) {
+            char raw[256] = "";
+            if (dns_read_name(pkt, len, pos, raw, sizeof(raw), NULL)) {
+                normalize_lan_hostname(raw, host_out, host_sz);
+                if (host_out && host_out[0]) return true;
+            }
+        }
+        pos += rdlen;
+    }
+    return false;
+}
+
+static bool is_private_or_loopback_ipv4(const char *ip, bool *is_loopback_out)
+{
+    if (is_loopback_out) *is_loopback_out = false;
+    uint32_t v = 0;
+    if (!parse_ipv4_u32(ip, &v)) return false;
+    uint8_t b0 = (uint8_t)(v >> 24);
+    uint8_t b1 = (uint8_t)((v >> 16) & 0xFF);
+    if (b0 == 127) {
+        if (is_loopback_out) *is_loopback_out = true;
+        return true;
+    }
+    if (b0 == 10) return true;
+    if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+    if (b0 == 192 && b1 == 168) return true;
+    if (b0 == 169 && b1 == 254) return true;
+    if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+    return false;
+}
+
+#ifndef _WIN32
+static void parse_resolv_conf_servers(const char *path, strvec_t *lan_dns, strvec_t *loopback_dns)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (strncmp(p, "nameserver", 10) != 0 || !isspace((unsigned char)p[10])) continue;
+        p += 10;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char ip[46];
+        size_t w = 0;
+        while (*p && !isspace((unsigned char)*p) && *p != '#' && *p != '%' && w + 1 < sizeof(ip))
+            ip[w++] = *p++;
+        ip[w] = '\0';
+        bool is_lb = false;
+        if (is_private_or_loopback_ipv4(ip, &is_lb)) {
+            sv_add_unique(is_lb ? loopback_dns : lan_dns, ip);
+        }
+    }
+    fclose(fp);
+}
+#endif
+
+static void collect_local_dns_servers(strvec_t *out)
+{
+    sv_init(out);
+    strvec_t lan_dns, lb_dns;
+    sv_init(&lan_dns);
+    sv_init(&lb_dns);
+
+#ifdef _WIN32
+    ULONG buf_sz = 32768;
+    IP_ADAPTER_ADDRESSES *addrs = (IP_ADAPTER_ADDRESSES *)malloc(buf_sz);
+    if (addrs) {
+        ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+        ULONG rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &buf_sz);
+        if (rc == ERROR_BUFFER_OVERFLOW) {
+            free(addrs);
+            addrs = (IP_ADAPTER_ADDRESSES *)malloc(buf_sz);
+            if (addrs) rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &buf_sz);
+        }
+        if (addrs && rc == NO_ERROR) {
+            for (IP_ADAPTER_ADDRESSES *aa = addrs; aa; aa = aa->Next) {
+                if (aa->OperStatus != IfOperStatusUp || aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+                for (IP_ADAPTER_DNS_SERVER_ADDRESS *ds = aa->FirstDnsServerAddress; ds; ds = ds->Next) {
+                    if (!ds->Address.lpSockaddr || ds->Address.lpSockaddr->sa_family != AF_INET) continue;
+                    char ip[46] = "";
+                    struct sockaddr_in *sin = (struct sockaddr_in *)ds->Address.lpSockaddr;
+                    if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+                        bool is_lb = false;
+                        if (is_private_or_loopback_ipv4(ip, &is_lb))
+                            sv_add_unique(is_lb ? &lb_dns : &lan_dns, ip);
+                    }
+                }
+                for (IP_ADAPTER_GATEWAY_ADDRESS_LH *gw = aa->FirstGatewayAddress; gw; gw = gw->Next) {
+                    if (!gw->Address.lpSockaddr || gw->Address.lpSockaddr->sa_family != AF_INET) continue;
+                    char ip[46] = "";
+                    struct sockaddr_in *sin = (struct sockaddr_in *)gw->Address.lpSockaddr;
+                    if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+                        bool is_lb = false;
+                        if (is_private_or_loopback_ipv4(ip, &is_lb))
+                            sv_add_unique(is_lb ? &lb_dns : &lan_dns, ip);
+                    }
+                }
+            }
+        }
+        free(addrs);
+    }
+#else
+#ifdef __linux__
+    parse_resolv_conf_servers("/run/systemd/resolve/resolv.conf", &lan_dns, &lb_dns);
+#endif
+    parse_resolv_conf_servers("/etc/resolv.conf", &lan_dns, &lb_dns);
+#ifdef __linux__
+    FILE *rfp = fopen("/proc/net/route", "r");
+    if (rfp) {
+        char line[256];
+        if (fgets(line, sizeof(line), rfp)) {
+            while (fgets(line, sizeof(line), rfp)) {
+                char iface[64], dest_hex[16], gw_hex[16];
+                if (sscanf(line, "%63s %15s %15s", iface, dest_hex, gw_hex) == 3) {
+                    if (!strcmp(dest_hex, "00000000") && strcmp(gw_hex, "00000000") != 0) {
+                        struct in_addr ga;
+                        ga.s_addr = (uint32_t)strtoul(gw_hex, NULL, 16);
+                        char gw_ip[46] = "";
+                        if (inet_ntop(AF_INET, &ga, gw_ip, sizeof(gw_ip))) {
+                            bool is_lb = false;
+                            if (is_private_or_loopback_ipv4(gw_ip, &is_lb) && !is_lb)
+                                sv_add_unique(&lan_dns, gw_ip);
+                        }
+                    }
+                }
+            }
+        }
+        fclose(rfp);
+    }
+#endif
+#endif
+
+    for (size_t i = 0; i < lan_dns.count && out->count < 4; i++) sv_add_unique(out, lan_dns.items[i]);
+    for (size_t i = 0; i < lb_dns.count && out->count < 4; i++) sv_add_unique(out, lb_dns.items[i]);
+    sv_free(&lan_dns);
+    sv_free(&lb_dns);
+}
+
+#ifdef __linux__
+static bool lookup_dhcp_leases_file(const char *ip, const char *mac, char *host_out, size_t host_sz)
+{
+    static const char *const paths[] = {
+        "/tmp/dhcp.leases",
+        "/var/lib/misc/dnsmasq.leases",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        FILE *fp = fopen(paths[i], "r");
+        if (!fp) continue;
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char exp[32], lmac[32], lip[64], lhost[160];
+            if (sscanf(line, "%31s %31s %63s %159s", exp, lmac, lip, lhost) == 4) {
+                bool match = false;
+                if (mac && *mac && !strcasecmp(lmac, mac)) match = true;
+                else if (ip && *ip && !strcmp(lip, ip)) match = true;
+                if (match && strcmp(lhost, "*") != 0) {
+                    normalize_lan_hostname(lhost, host_out, host_sz);
+                    if (host_out[0]) {
+                        fclose(fp);
+                        return true;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+    return false;
+}
+#endif
+
+static size_t build_dns_ptr_query(const char *ip, uint16_t txid, uint8_t *buf, size_t buf_sz)
+{
+    uint32_t v = 0;
+    if (!parse_ipv4_u32(ip, &v) || buf_sz < 64) return 0;
+    uint8_t o0 = (uint8_t)(v >> 24), o1 = (uint8_t)((v >> 16) & 0xFF),
+            o2 = (uint8_t)((v >> 8) & 0xFF), o3 = (uint8_t)(v & 0xFF);
+    char qname[64];
+    snprintf(qname, sizeof(qname), "%u.%u.%u.%u.in-addr.arpa", o3, o2, o1, o0);
+
+    memset(buf, 0, 12);
+    buf[0] = (uint8_t)(txid >> 8);
+    buf[1] = (uint8_t)(txid & 0xFF);
+    buf[2] = 0x01; /* RD = 1 */
+    buf[5] = 0x01; /* QDCOUNT = 1 */
+    size_t pos = 12;
+
+    const char *p = qname;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t ll = dot ? (size_t)(dot - p) : strlen(p);
+        if (ll == 0 || ll > 63 || pos + 1 + ll + 5 > buf_sz) return 0;
+        buf[pos++] = (uint8_t)ll;
+        memcpy(buf + pos, p, ll);
+        pos += ll;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    buf[pos++] = 0x00;
+    buf[pos++] = 0x00; buf[pos++] = 0x0C; /* QTYPE = PTR (12) */
+    buf[pos++] = 0x00; buf[pos++] = 0x01; /* QCLASS = IN (1) */
+    return pos;
+}
+
+bool ipc_resolve_lan_hostname(const char *ip, const char *mac, char *host_out, size_t host_sz)
+{
+    if (!host_out || host_sz == 0) return false;
+    host_out[0] = '\0';
+    if (!ip || !ipc_is_ipv4(ip)) return false;
+
+#ifdef __linux__
+    if (lookup_dhcp_leases_file(ip, mac, host_out, host_sz)) return true;
+#else
+    (void)mac;
+#endif
+
+    strvec_t servers;
+    collect_local_dns_servers(&servers);
+    if (servers.count == 0) { sv_free(&servers); return false; }
+
+    uint16_t txid = (uint16_t)((ipc_mono_ms() ^ (uintptr_t)ip) & 0xFFFF);
+    if (txid == 0) txid = 0x4242;
+    uint8_t qbuf[96];
+    size_t qlen = build_dns_ptr_query(ip, txid, qbuf, sizeof(qbuf));
+    if (qlen == 0) { sv_free(&servers); return false; }
+
+    bool found = false;
+    int nxdomain_lan_hits = 0;
+
+    for (size_t i = 0; i < servers.count && !found; i++) {
+        const char *ns = servers.items[i];
+        bool is_lb = false;
+        is_private_or_loopback_ipv4(ns, &is_lb);
+        /* If a direct LAN DNS server already answered NXDOMAIN, skip slow loopback stub */
+        if (is_lb && nxdomain_lan_hits > 0) break;
+
+        ipc_sock_t fd = (ipc_sock_t)socket(AF_INET, SOCK_DGRAM, 0);
+        if (!IPC_SOCK_VALID(fd)) continue;
+        ipc_sock_set_nonblock(fd);
+        ipc_sock_set_cloexec(fd);
+
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(53);
+        if (inet_pton(AF_INET, ns, &sa.sin_addr) == 1) {
+            uint16_t cur_txid = (uint16_t)(txid + (uint16_t)i);
+            qbuf[0] = (uint8_t)(cur_txid >> 8);
+            qbuf[1] = (uint8_t)(cur_txid & 0xFF);
+            if (sendto((SOCKET_CAST)fd, (const char *)qbuf, (int)qlen, 0,
+                       (struct sockaddr *)&sa, sizeof(sa)) == (int)qlen) {
+                ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)fd, .events = POLLIN, .revents = 0 };
+                if (ipc_poll(&pfd, 1, 280) > 0) {
+                    uint8_t rbuf[512];
+                    ptrdiff_t n = recvfrom((SOCKET_CAST)fd, (char *)rbuf, (int)sizeof(rbuf), 0, NULL, NULL);
+                    if (n >= 12) {
+                        int rcode = -1;
+                        if (ipc_parse_dns_ptr_reply(rbuf, (size_t)n, cur_txid, host_out, host_sz, &rcode)) {
+                            found = true;
+                        } else if (rcode == 3 && !is_lb) {
+                            nxdomain_lan_hits++;
+                            if (nxdomain_lan_hits >= 2) {
+                                ipc_close_sock(fd);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ipc_close_sock(fd);
+    }
+
+    sv_free(&servers);
+    return found;
+}
+
+static void enrich_switch_hostname(ipc_device_t *dev, const char *ip)
+{
+    if (!dev || !ip || !*ip) return;
+    char host[129] = "";
+    dev->dns_probed = true;
+    if (ipc_resolve_lan_hostname(ip, dev->mac, host, sizeof(host)) && host[0]) {
+        if (!dev->name[0]) ipc_strlcpy(dev->name, host, sizeof(dev->name));
+        if (ipc_is_generic_model(dev->model) && ipc_hostname_looks_like_model(host)) {
+            ipc_strlcpy(dev->model, host, sizeof(dev->model));
+        }
+    }
+}
+
 static const char *SOAP_CTYPE = "application/soap+xml; charset=utf-8";
 
 static void enrich_via_onvif_and_rtsp(ipc_device_t *dev, const char *ip, int port,
@@ -1447,6 +1887,7 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
                 } else {
                     ipc_strlcpy(dev->model, def_model, sizeof(dev->model));
                 }
+                enrich_switch_hostname(dev, ip);
                 dev->http_port = port;
                 dev->http_probed = true;
                 ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
@@ -1627,6 +2068,7 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
                 } else {
                     ipc_strlcpy(dev->model, def_model, sizeof(dev->model));
                 }
+                enrich_switch_hostname(dev, ip);
                 dev->http_port = port;
                 dev->http_probed = true;
                 ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
@@ -1665,6 +2107,7 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
                     }
                     if (title[0]) ipc_strlcpy(dev->model, title, sizeof(dev->model));
                     else if (r.server[0]) ipc_strlcpy(dev->model, r.server, sizeof(dev->model));
+                    enrich_switch_hostname(dev, ip);
                     dev->http_port = port;
                     dev->http_probed = true;
                     ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
@@ -1820,14 +2263,17 @@ ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t
     return found;
 }
 
-/* ---------------- Automatic LAN Enrichment (RTSP/554 + OUI-Matched HTTP) ---------------- */
+/* ---------------- Automatic LAN Enrichment (RTSP/554 + OUI HTTP + Reverse DNS PTR) ---------------- */
 
 typedef struct {
     char          ip[46];
+    char          mac[18];
     bool          check_rtsp;
     bool          check_http;
+    bool          check_dns;
     bool          rtsp_ok;
     char          rtsp_banner[193];
+    char          dns_host[129];
     ipc_device_t *http_dev;
 } enrich_item_t;
 
@@ -1858,6 +2304,9 @@ static void *enrich_worker_fn(void *arg)
         if (it->check_http) {
             it->http_dev = probe_single_http_endpoint(it->ip, 80, pool->now_ms, &pool->oui_db);
         }
+        if (it->check_dns && !(it->http_dev && it->http_dev->name[0])) {
+            ipc_resolve_lan_hostname(it->ip, it->mac, it->dns_host, sizeof(it->dns_host));
+        }
     }
     return NULL;
 }
@@ -1883,14 +2332,19 @@ void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strv
 
         bool want_rtsp = is_cam && !d->rtsp_probed && d->rtsp_port <= 0;
         bool want_http = !is_cam && !is_net && !d->http_probed && d->oui_vendor[0] != '\0';
-        if (!want_rtsp && !want_http) continue;
+        bool want_dns = !d->dns_probed && (!d->name[0] || (is_net && ipc_is_generic_model(d->model))) &&
+                        (is_net || want_http || d->oui_vendor[0] != '\0');
+        if (!want_rtsp && !want_http && !want_dns) continue;
 
         memset(&items[nitems], 0, sizeof(items[nitems]));
         ipc_strlcpy(items[nitems].ip, d->ip, sizeof(items[nitems].ip));
+        ipc_strlcpy(items[nitems].mac, d->mac, sizeof(items[nitems].mac));
         items[nitems].check_rtsp = want_rtsp;
         items[nitems].check_http = want_http;
+        items[nitems].check_dns = want_dns;
         if (want_rtsp) d->rtsp_probed = true;
         if (want_http) d->http_probed = true;
+        if (want_dns) d->dns_probed = true;
         nitems++;
     }
 
@@ -1929,6 +2383,22 @@ void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strv
         }
         if (items[i].http_dev) {
             ipc_cache_observe(cache, items[i].http_dev);
+        }
+        if (items[i].dns_host[0]) {
+            for (size_t c = 0; c < cache->count; c++) {
+                ipc_device_t *d = cache->items[c];
+                if (!strcmp(d->ip, items[i].ip)) {
+                    if (!d->name[0]) ipc_strlcpy(d->name, items[i].dns_host, sizeof(d->name));
+                    bool d_is_net = false;
+                    for (size_t p = 0; p < d->protocols.count; p++) {
+                        if (ipc_is_network_device_protocol(d->protocols.items[p])) d_is_net = true;
+                    }
+                    if ((d_is_net || !d->model[0]) && ipc_is_generic_model(d->model) &&
+                        ipc_hostname_looks_like_model(items[i].dns_host)) {
+                        ipc_strlcpy(d->model, items[i].dns_host, sizeof(d->model));
+                    }
+                }
+            }
         }
     }
 }

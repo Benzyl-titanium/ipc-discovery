@@ -7,6 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+bool ipc_is_generic_model(const char *m)
+{
+    if (!m || !*m) return true;
+    return !strcmp(m, "TP-Link 网管交换机") ||
+           !strcmp(m, "Mercury 网管交换机") ||
+           !strcmp(m, "FAST 网管交换机") ||
+           !strcmp(m, "网管交换机") ||
+           !strcasecmp(m, "switch") ||
+           !strcasecmp(m, "unknown");
+}
+
 static bool is_generic_mfg(const char *v)
 {
     if (!v || !*v) return true;
@@ -68,7 +79,10 @@ static void merge_device(ipc_device_t *dst, const ipc_device_t *src)
         ipc_strlcpy(dst->ip, src->ip, sizeof(dst->ip));
     if (!dst->mac[0] && src->mac[0]) ipc_strlcpy(dst->mac, src->mac, sizeof(dst->mac));
     if (!dst->oui_vendor[0] && src->oui_vendor[0]) ipc_strlcpy(dst->oui_vendor, src->oui_vendor, sizeof(dst->oui_vendor));
-    if (!dst->model[0] && src->model[0]) ipc_strlcpy(dst->model, src->model, sizeof(dst->model));
+    if (src->model[0] && (!dst->model[0] ||
+        (ipc_is_generic_model(dst->model) && !ipc_is_generic_model(src->model)))) {
+        ipc_strlcpy(dst->model, src->model, sizeof(dst->model));
+    }
     if (!dst->name[0] && src->name[0]) ipc_strlcpy(dst->name, src->name, sizeof(dst->name));
     if (!dst->serial[0] && src->serial[0]) ipc_strlcpy(dst->serial, src->serial, sizeof(dst->serial));
     if (!dst->firmware[0] && src->firmware[0]) ipc_strlcpy(dst->firmware, src->firmware, sizeof(dst->firmware));
@@ -86,6 +100,7 @@ static void merge_device(ipc_device_t *dst, const ipc_device_t *src)
     if (dst->metadata_version < 0 && src->metadata_version >= 0) dst->metadata_version = src->metadata_version;
     if (src->rtsp_probed) dst->rtsp_probed = true;
     if (src->http_probed) dst->http_probed = true;
+    if (src->dns_probed) dst->dns_probed = true;
 
     if (mfg_rank(src->manufacturer, src->manufacturer_source) >
         mfg_rank(dst->manufacturer, dst->manufacturer_source)) {

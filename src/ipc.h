@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.3.2-c"
+#define IPC_VERSION              "1.3.3-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -183,6 +183,7 @@ typedef struct {
     uint32_t responses;
     bool     rtsp_probed;
     bool     http_probed;
+    bool     dns_probed;
 } ipc_device_t;
 
 /* Device cache */
@@ -326,6 +327,7 @@ void   ipc_xml_find_all(const char *xml, size_t xml_len, const char *local_tag, 
 /* ---------- cache.c ---------- */
 void   ipc_cache_init(ipc_cache_t *c, double online_window, double cache_ttl,
                       size_t max_entries, const char *oui_file);
+bool   ipc_is_generic_model(const char *model);
 void   ipc_cache_free(ipc_cache_t *c);
 void   ipc_cache_observe(ipc_cache_t *c, ipc_device_t *incoming);
 void   ipc_cache_prune(ipc_cache_t *c, uint64_t now_ms);
@@ -360,6 +362,10 @@ size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_i
                                  ipc_device_t **out_list, size_t max_out, int max_workers);
 ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports);
 bool   ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz);
+bool   ipc_hostname_looks_like_model(const char *host);
+bool   ipc_parse_dns_ptr_reply(const uint8_t *pkt, size_t len, uint16_t txid,
+                               char *host_out, size_t host_sz, int *rcode_out);
+bool   ipc_resolve_lan_hostname(const char *ip, const char *mac, char *host_out, size_t host_sz);
 void   ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strvec_t *skip_ips);
 size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 

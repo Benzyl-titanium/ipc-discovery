@@ -43,8 +43,8 @@ static void test_util_and_json(void)
     char mac[18];
     EXPECT(ipc_normalize_mac("AA-BB-CC-DD-EE-FF", mac), "normalize dash MAC");
     EXPECT_STREQ(mac, "aa:bb:cc:dd:ee:ff", "dash MAC lowercase");
-    EXPECT(ipc_normalize_mac("849A409C490A", mac), "normalize raw hex MAC");
-    EXPECT_STREQ(mac, "84:9a:40:9c:49:0a", "raw hex MAC");
+    EXPECT(ipc_normalize_mac("849A40112233", mac), "normalize raw hex MAC");
+    EXPECT_STREQ(mac, "84:9a:40:11:22:33", "raw hex MAC");
     EXPECT(!ipc_normalize_mac("not-a-mac", mac), "reject invalid MAC");
 
     EXPECT(ipc_is_ipv4("192.168.1.100"), "valid IPv4");
@@ -85,9 +85,9 @@ static void test_util_and_json(void)
     oui_db_t db;
     oui_db_init(&db, "/nonexistent/oui-test.txt");
     EXPECT_STREQ(oui_db_lookup(&db, "84:9a:40:11:22:33"), "Hikvision", "OUI Hikvision");
-    EXPECT_STREQ(oui_db_lookup(&db, "e4:e6:6c:33:b2:29"), "Tiandy", "OUI Tiandy");
+    EXPECT_STREQ(oui_db_lookup(&db, "e4:e6:6c:11:22:33"), "Tiandy", "OUI Tiandy");
     EXPECT_STREQ(oui_db_lookup(&db, "00:12:12:aa:bb:cc"), "Xiongmai", "OUI Xiongmai");
-    EXPECT_STREQ(oui_db_lookup(&db, "74:39:89:c8:6a:fa"), "TP-Link", "OUI TP-Link TL-SG2008D");
+    EXPECT_STREQ(oui_db_lookup(&db, "74:39:89:11:22:33"), "TP-Link", "OUI TP-Link TL-SG2008D");
     EXPECT_STREQ(oui_db_lookup(&db, "ac:cc:8e:01:02:03"), "Axis", "OUI Axis");
     EXPECT_STREQ(oui_db_lookup(&db, "ec:71:db:01:02:03"), "Reolink", "OUI Reolink");
     EXPECT_STREQ(oui_db_lookup(&db, "02:00:00:00:00:01"), "", "OUI unknown");
@@ -330,16 +330,28 @@ static void test_layer2_vlan_arp_and_dhcp(void)
     bootp[28] = 0x84; bootp[29] = 0x9a; bootp[30] = 0x40;
     bootp[31] = 0xaa; bootp[32] = 0xbb; bootp[33] = 0xcc;
     memcpy(bootp + 236, "\x63\x82\x53\x63", 4);
-    /* Option 53 = DHCP Discover (1), Option 50 = Requested IP 192.168.99.77, Option 255 = End */
-    uint8_t opts[] = { 53, 1, 1, 50, 4, 192, 168, 99, 77, 255 };
+    /* Option 53 = DHCP Request (3), Option 50 = Requested IP, Option 12 = Host Name, Option 60 = Vendor */
+    uint8_t opts[] = {
+        53, 1, 3,
+        50, 4, 192, 168, 99, 77,
+        12, 10, 'T', 'L', '-', 'S', 'G', '2', '0', '0', '8', 'D',
+        60, 7, 'T', 'P', '-', 'L', 'I', 'N', 'K',
+        255
+    };
+    uint16_t dhcp_ip_tot = (uint16_t)(20 + 8 + 240 + sizeof(opts));
+    wr_be16(ip + 2, dhcp_ip_tot);
+    wr_be16(udp + 4, (uint16_t)(8 + 240 + sizeof(opts)));
     memcpy(bootp + 240, opts, sizeof(opts));
 
     proto = NULL;
-    dev = ipc_parse_layer2_frame(dhcp, 14 + ip_tot, 7000, &proto);
-    EXPECT(dev != NULL && proto && strcmp(proto, "dhcp") == 0, "parse DHCP Discover frame");
+    dev = ipc_parse_layer2_frame(dhcp, 14 + dhcp_ip_tot, 7000, &proto);
+    EXPECT(dev != NULL && proto && strcmp(proto, "dhcp") == 0, "parse DHCP Request with Opt 12/60");
     if (dev) {
         EXPECT_STREQ(dev->ip, "192.168.99.77", "DHCP requested IP");
         EXPECT_STREQ(dev->mac, "84:9a:40:aa:bb:cc", "DHCP client MAC");
+        EXPECT_STREQ(dev->name, "TL-SG2008D", "DHCP Option 12 hostname");
+        EXPECT_STREQ(dev->model, "TL-SG2008D", "DHCP Option 12 model promotion");
+        EXPECT_STREQ(dev->manufacturer, "TP-Link", "DHCP Option 60 vendor");
         EXPECT(dev->dhcp == 1, "DHCP flag");
         ipc_device_free(dev);
     }
@@ -354,7 +366,7 @@ static void test_layer2_vlan_arp_and_dhcp(void)
     wr_be16(lldp + lp, (uint16_t)((1 << 9) | 7)); lp += 2;
     lldp[lp++] = 4;
     lldp[lp++] = 0x74; lldp[lp++] = 0x39; lldp[lp++] = 0x89;
-    lldp[lp++] = 0xc8; lldp[lp++] = 0x6a; lldp[lp++] = 0xfa;
+    lldp[lp++] = 0x11; lldp[lp++] = 0x22; lldp[lp++] = 0x33;
     /* TLV 5 (System Name): "TL-SG2008D" */
     const char *sname = "TL-SG2008D";
     wr_be16(lldp + lp, (uint16_t)((5 << 9) | (uint16_t)strlen(sname))); lp += 2;
@@ -375,7 +387,7 @@ static void test_layer2_vlan_arp_and_dhcp(void)
     EXPECT(dev != NULL && proto && strcmp(proto, "lldp") == 0, "parse LLDP frame");
     if (dev) {
         EXPECT_STREQ(dev->ip, "10.0.0.76", "LLDP mgmt IP");
-        EXPECT_STREQ(dev->mac, "74:39:89:c8:6a:fa", "LLDP chassis MAC");
+        EXPECT_STREQ(dev->mac, "74:39:89:11:22:33", "LLDP chassis MAC");
         EXPECT_STREQ(dev->name, "TL-SG2008D", "LLDP system name");
         EXPECT_STREQ(dev->manufacturer, "TP-Link", "LLDP vendor inferred");
         ipc_device_free(dev);
@@ -466,6 +478,69 @@ static void test_cache_merge_and_l3_parsers(void)
     int ports[16];
     size_t np = ipc_parse_port_list("80, 8080, 80, 99999, 8000, abc", ports, 16);
     EXPECT(np == 3 && ports[0] == 80 && ports[1] == 8080 && ports[2] == 8000, "parse/dedupe L3 port list");
+
+    /* Generic switch model upgrade in cache merge */
+    ipc_cache_t sw_cache;
+    ipc_cache_init(&sw_cache, 60.0, 300.0, 16, "/nonexistent/oui.txt");
+    ipc_device_t *s1 = ipc_device_new("tplink-switch-http", "10.0.0.76", 12000);
+    ipc_strlcpy(s1->ip, "10.0.0.76", sizeof(s1->ip));
+    ipc_strlcpy(s1->mac, "74:39:89:11:22:33", sizeof(s1->mac));
+    ipc_strlcpy(s1->model, "TP-Link 网管交换机", sizeof(s1->model));
+    ipc_cache_observe(&sw_cache, s1);
+
+    ipc_device_t *s2 = ipc_device_new("lldp", "10.0.0.76", 12100);
+    ipc_strlcpy(s2->ip, "10.0.0.76", sizeof(s2->ip));
+    ipc_strlcpy(s2->mac, "74:39:89:11:22:33", sizeof(s2->mac));
+    ipc_strlcpy(s2->model, "TL-SG2008D", sizeof(s2->model));
+    ipc_cache_observe(&sw_cache, s2);
+    EXPECT(sw_cache.count == 1, "switch observations merged");
+    if (sw_cache.count == 1) {
+        EXPECT_STREQ(sw_cache.items[0]->model, "TL-SG2008D", "specific model upgrades generic placeholder");
+    }
+    ipc_cache_free(&sw_cache);
+}
+
+static void test_dns_ptr_and_hostname_heuristics(void)
+{
+    /* Valid DNS PTR reply for 76.0.0.10.in-addr.arpa -> TL-SG2008D.lan */
+    static const uint8_t ptr_pkt[] = {
+        0xab, 0xcd, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        2, '7', '6', 1, '0', 1, '0', 2, '1', '0',
+        7, 'i', 'n', '-', 'a', 'd', 'd', 'r', 4, 'a', 'r', 'p', 'a', 0,
+        0x00, 0x0c, 0x00, 0x01,
+        0xc0, 0x0c, 0x00, 0x0c, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x10,
+        10, 'T', 'L', '-', 'S', 'G', '2', '0', '0', '8', 'D', 3, 'l', 'a', 'n', 0
+    };
+    char host[129] = "";
+    int rcode = -1;
+    EXPECT(ipc_parse_dns_ptr_reply(ptr_pkt, sizeof(ptr_pkt), 0xabcd, host, sizeof(host), &rcode),
+           "parse valid DNS PTR reply");
+    EXPECT(rcode == 0, "DNS PTR rcode == 0");
+    EXPECT_STREQ(host, "TL-SG2008D", "DNS PTR strips .lan suffix");
+    EXPECT(ipc_hostname_looks_like_model(host), "TL-SG2008D recognized as device model");
+
+    /* Reject generic client hostnames as hardware models */
+    EXPECT(!ipc_hostname_looks_like_model("DESKTOP-12345"), "reject Windows desktop hostname as model");
+    EXPECT(!ipc_hostname_looks_like_model("localhost"), "reject localhost as model");
+    EXPECT(!ipc_hostname_looks_like_model("10.0.0.76"), "reject IP literal as model");
+    EXPECT(ipc_hostname_looks_like_model("RG-NBS3100"), "accept Ruijie switch model");
+
+    /* Malformed DNS PTR with compression pointer loop (0xC0 0x0C pointing to itself) */
+    static const uint8_t loop_pkt[] = {
+        0xab, 0xcd, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0xc0, 0x0c, 0x00, 0x0c, 0x00, 0x01,
+        0xc0, 0x0c, 0x00, 0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x02, 0xc0, 0x0c
+    };
+    EXPECT(!ipc_parse_dns_ptr_reply(loop_pkt, sizeof(loop_pkt), 0xabcd, host, sizeof(host), &rcode),
+           "reject DNS compression loop safely");
+
+    /* NXDOMAIN reply */
+    static const uint8_t nx_pkt[] = {
+        0x11, 0x22, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    EXPECT(!ipc_parse_dns_ptr_reply(nx_pkt, sizeof(nx_pkt), 0x1122, host, sizeof(host), &rcode),
+           "handle DNS NXDOMAIN");
+    EXPECT(rcode == 3, "DNS NXDOMAIN rcode == 3");
 }
 
 int main(void)
@@ -476,6 +551,7 @@ int main(void)
     test_layer2_vlan_arp_and_dhcp();
     test_malformed_and_fuzz_inputs();
     test_cache_merge_and_l3_parsers();
+    test_dns_ptr_and_hostname_heuristics();
 
     printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

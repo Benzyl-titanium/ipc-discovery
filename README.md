@@ -67,12 +67,12 @@
 
 ### 2. 被动二层观察、交换机 / 网络设备识别与 RTSP 端口自动校验
 
-- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover** 与 **LLDP (`0x88cc`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
+- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）与 **LLDP (`0x88cc`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
 - **无特权与 Windows 自动回退**：Linux 普通用户自动读取 `/proc/net/arp`，Windows 原生调用 `GetIpNetTable()` 读取系统内核 ARP 表。
 - **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
-- **自动 RTSP `554` 校验与交换机 HTTP 指纹补全**：
+- **自动 RTSP `554` 校验、交换机 HTTP 指纹与局域网型号反查**：
   - 对未在 UDP 报文中显式上报 `RtspPort` 的已确认摄像机，自动发起极速 TCP `554` `RTSP OPTIONS` 探测并在详情页准确展示 RTSP 端口；
-  - 对命中网络设备/安防 OUI 的二层候选设备自动补全 HTTP 指纹（如 TP-Link `TL-SG2008D` 等 Web 网管交换机），归类为独立的 **网络设备 (`network-device`)** 并生成可点击管理入口，不污染摄像机计数；
+  - 对命中网络设备/安防 OUI 的二层候选设备自动补全 HTTP 指纹（如 TP-Link `TL-SG2008D` 等 Web 网管交换机），并结合局域网 **Reverse DNS PTR**（毫秒级直连局域网 DNS/网关，绝不外发公网）、本地 DHCP 租约文件（如 OpenWrt `/tmp/dhcp.leases`）与 **DHCP Option 12** 自动解析准确设备型号（如 `TL-SG2008D`），归类为独立的 **网络设备 (`network-device`)** 并生成可点击管理入口，不污染摄像机计数；
   - 仍支持在详情弹窗中对任意 IP 点击「深度探测」手动执行多端口（`80, 8080, 8000`）指纹探测。
 - **严格准确性边界**：资产明确划分为 **协议确认摄像机 (`camera`)**、**网络设备 (`network-device`)** 与 **二层候选 (`layer2-candidate`)**，不会仅凭 MAC OUI 误判为摄像机。
 
