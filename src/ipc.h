@@ -1,0 +1,367 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef IPC_DISCOVERY_C_H
+#define IPC_DISCOVERY_C_H
+
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define IPC_VERSION              "1.2.0-c"
+#define WS_DISCOVERY_GROUP       "239.255.255.250"
+#define WS_DISCOVERY_PORT        3702
+#define WS_DISCOVERY_SOURCE_PORT 3705
+#define SADP_PORT                37020
+#define DAHUA_DVRIP_PORT         5050
+#define DAHUA_DVRIP_SOURCE_PORT  5051
+#define DAHUA_DHIP_GROUP         "239.255.255.251"
+#define DHIP_HEADER_SIZE         32
+
+#define DEFAULT_OUI_PATH         "/etc/ipc-discovery/oui-camera.txt"
+#define MAX_SOCKET_DRAIN         256
+#define MAX_L3_TARGET_IPS        1024
+#define L3_BATCH_HOSTS           12
+#define L3_BATCH_INTERVAL_MS     40
+#define MAX_JSON_DEPTH           32
+#define MAX_WARNINGS             64
+#define MAX_IFACES               64
+#define MAX_SOCKETS              16
+
+/* Dynamic string buffer */
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} strbuf_t;
+
+void  sb_init(strbuf_t *sb);
+void  sb_free(strbuf_t *sb);
+bool  sb_reserve(strbuf_t *sb, size_t extra);
+bool  sb_append_n(strbuf_t *sb, const char *s, size_t n);
+bool  sb_append(strbuf_t *sb, const char *s);
+bool  sb_appendf(strbuf_t *sb, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+bool  sb_json_str(strbuf_t *sb, const char *s);
+
+/* String vector */
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} strvec_t;
+
+void  sv_init(strvec_t *v);
+void  sv_free(strvec_t *v);
+bool  sv_add_unique(strvec_t *v, const char *s);
+bool  sv_contains(const strvec_t *v, const char *s);
+bool  sv_copy(strvec_t *dst, const strvec_t *src);
+void  sv_merge(strvec_t *dst, const strvec_t *src);
+
+/* Minimal safe JSON DOM */
+typedef enum {
+    J_NULL = 0,
+    J_BOOL,
+    J_NUM,
+    J_STR,
+    J_ARRAY,
+    J_OBJECT
+} jtype_t;
+
+typedef struct jval jval_t;
+typedef struct {
+    char   *key;
+    jval_t *val;
+} jpair_t;
+
+struct jval {
+    jtype_t type;
+    union {
+        bool   b;
+        double num;
+        char  *str;
+        struct { jval_t **items; size_t count; size_t cap; } arr;
+        struct { jpair_t *pairs; size_t count; size_t cap; } obj;
+    } u;
+};
+
+jval_t       *json_parse(const char *text, size_t len);
+void          json_free(jval_t *v);
+const jval_t *jval_get(const jval_t *obj, const char *key);
+const char   *jval_str(const jval_t *v, const char *def);
+bool          jval_as_bool(const jval_t *v, bool def, bool *present);
+double        jval_as_double(const jval_t *v, double def, bool *ok);
+int           jval_as_int(const jval_t *v, int def, bool *ok);
+
+/* OUI table */
+typedef struct {
+    char prefix[9]; /* "aa:bb:cc" */
+    char vendor[129];
+} oui_entry_t;
+
+typedef struct {
+    oui_entry_t *entries;
+    size_t       count;
+    size_t       cap;
+} oui_db_t;
+
+void        oui_db_init(oui_db_t *db, const char *override_path);
+void        oui_db_free(oui_db_t *db);
+const char *oui_db_lookup(const oui_db_t *db, const char *mac);
+
+/* Network interface info */
+typedef struct {
+    char name[32];
+    char address[46];
+    char netmask[46];
+    char broadcast[46];
+    char mac[18];
+} ipc_iface_t;
+
+/* Engine configuration */
+typedef struct {
+    char   interface[32];
+    double probe_interval;
+    double scan_wait;
+    int    retries;
+    double retry_interval;
+    double online_window;
+    double cache_ttl;
+    int    max_entries;
+    char   oui_file[256];
+    bool   no_onvif;
+    bool   no_uniview;
+    bool   no_sadp;
+    bool   no_dahua;
+    bool   no_directed_broadcast;
+} ipc_config_t;
+
+/* Discovery statistics */
+typedef struct {
+    uint64_t probes_sent;
+    uint64_t datagrams_received;
+    uint64_t datagrams_ignored;
+    uint64_t arp_packets;
+    uint64_t dhcp_packets;
+} ipc_stats_t;
+
+/* Device record */
+typedef struct {
+    strvec_t protocols;
+    char     ip[46];
+    char     mac[18];
+    char     manufacturer[129];
+    char     manufacturer_source[32];
+    char     oui_vendor[129];
+    char     model[129];
+    char     name[129];
+    char     serial[129];
+    char     firmware[193];
+    char     endpoint[257];
+    char     web_url[257];
+    char     subnet_mask[46];
+    char     gateway[46];
+    int      http_port;        /* <= 0 means null */
+    int      rtsp_port;        /* <= 0 means null */
+    int      command_port;     /* <= 0 means null */
+    int      activated;        /* -1=null, 0=false, 1=true */
+    int      dhcp;             /* -1=null, 0=false, 1=true */
+    int      video_sources;    /* < 0 means null */
+    int      metadata_version; /* < 0 means null */
+    strvec_t xaddrs;
+    strvec_t rtsp_urls;
+    strvec_t device_types;
+    strvec_t scopes;
+    strvec_t source_ips;
+    uint64_t first_seen_ms;
+    uint64_t last_seen_ms;
+    uint32_t responses;
+} ipc_device_t;
+
+/* Device cache */
+typedef struct {
+    ipc_device_t **items;
+    size_t         count;
+    size_t         cap;
+    size_t         max_entries;
+    uint64_t       online_window_ms;
+    uint64_t       cache_ttl_ms;
+    oui_db_t       oui_db;
+} ipc_cache_t;
+
+/* Probe payloads */
+typedef struct {
+    char   onvif[1024];
+    size_t onvif_len;
+    char   uniview[1024];
+    size_t uniview_len;
+    char   sadp[256];
+    size_t sadp_len;
+    char   sadp_unicast[256];
+    size_t sadp_unicast_len;
+    uint8_t dvrip[32];
+    size_t  dvrip_len;
+    uint8_t dhip[128];
+    size_t  dhip_len;
+} ipc_probes_t;
+
+/* Socket set */
+typedef struct {
+    int  fd;
+    char name[32];
+    bool is_layer2;
+} ipc_sock_entry_t;
+
+typedef struct {
+    ipc_sock_entry_t entries[MAX_SOCKETS];
+    size_t           count;
+    int              onvif_fd;
+    int              sadp_fd;
+    int              dvrip_fd;
+    int              dhip_fds[3];
+    int              layer2_fd;
+} ipc_sockset_t;
+
+/* L3 temporary route/IP manager */
+typedef struct {
+    char cidr[32];
+    char dev[32];
+    char gw[46];
+    bool is_addr;
+    bool is_link_route;
+} temp_net_change_t;
+
+typedef struct {
+    ipc_iface_t       iface;
+    char              subnet_spec[512];
+    char              gateway[46];
+    bool              add_temp_ip;
+    temp_net_change_t changes[32];
+    size_t            change_count;
+    strvec_t          temp_ips;
+    strvec_t          applied_items;
+    bool              cleaned;
+} temp_route_mgr_t;
+
+/* Engine manager (thread-safe control plane for HTTP API) */
+typedef struct ipc_engine ipc_engine_t;
+
+/* ---------- util.c ---------- */
+uint64_t ipc_now_ms(void);
+uint64_t ipc_mono_ms(void);
+void     ipc_strlcpy(char *dst, const char *src, size_t dst_size);
+void     ipc_trim(char *s);
+bool     ipc_is_ipv4(const char *s);
+bool     ipc_normalize_mac(const char *in, char out[18]);
+bool     ipc_normalize_oui(const char *in, char out[9]);
+void     ipc_format_mac_bytes(const uint8_t mac[6], char out[18]);
+void     ipc_uuid4(char out[37], bool upper);
+int      ipc_parse_bool_str(const char *s);
+int      ipc_parse_int_str(const char *s, int def);
+void     ipc_build_web_url(const char *ip, int port, const char *scheme, char *out, size_t out_sz);
+bool     ipc_extract_url_host(const char *url, char *host, size_t host_sz, int *port_out);
+void     ipc_extract_rtsp_urls(const char *text, strvec_t *out);
+void     ipc_percent_decode(char *s);
+void     ipc_warning_once(strvec_t *warnings, const char *msg);
+bool     ipc_is_active_camera_protocol(const char *proto);
+void     ipc_config_defaults(ipc_config_t *cfg);
+void     ipc_config_to_json(const ipc_config_t *cfg, strbuf_t *sb);
+void     ipc_iface_to_json(const ipc_iface_t *iface, strbuf_t *sb);
+bool     ipc_is_root(void);
+int      ipc_run_cmd_argv(const char *bin, char *const argv[], char *out_buf, size_t out_sz,
+                          char *err_buf, size_t err_sz, int timeout_ms);
+const char *ipc_find_ip_bin(void);
+
+/* ---------- netif.c ---------- */
+size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out);
+bool   ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz);
+bool   ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, size_t err_sz);
+bool   ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
+                        ipc_sockset_t *socks, strvec_t *warnings, char *err, size_t err_sz);
+void   ipc_close_sockets(ipc_sockset_t *socks);
+void   ipc_build_probes(ipc_probes_t *p);
+int    ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t port,
+                     const char *label, strvec_t *warnings);
+uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
+                        const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings);
+size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
+                         ipc_device_t **out_list, size_t max_out, uint64_t now_ms);
+int    ipc_acquire_lock(char *err, size_t err_sz);
+void   ipc_release_lock(int fd);
+
+/* ---------- protocols.c ---------- */
+void   ipc_device_init(ipc_device_t *dev, const char *proto, const char *source_ip, uint64_t now_ms);
+void   ipc_device_free(ipc_device_t *dev);
+ipc_device_t *ipc_device_new(const char *proto, const char *source_ip, uint64_t now_ms);
+void   ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_device_t *dev);
+size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
+                             uint64_t now_ms, ipc_device_t **out_list, size_t max_out);
+ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t now_ms,
+                                     const char **proto_out);
+bool   ipc_xml_find_first(const char *xml, size_t xml_len, const char *local_tag,
+                          char *out, size_t out_sz);
+void   ipc_xml_find_all(const char *xml, size_t xml_len, const char *local_tag, strvec_t *out);
+
+/* ---------- cache.c ---------- */
+void   ipc_cache_init(ipc_cache_t *c, double online_window, double cache_ttl,
+                      size_t max_entries, const char *oui_file);
+void   ipc_cache_free(ipc_cache_t *c);
+void   ipc_cache_observe(ipc_cache_t *c, ipc_device_t *incoming);
+void   ipc_cache_prune(ipc_cache_t *c, uint64_t now_ms);
+size_t ipc_cache_clear(ipc_cache_t *c);
+void   ipc_build_rtsp_hints(const ipc_device_t *dev, strvec_t *hints);
+void   ipc_build_result_json(ipc_cache_t *cache, const ipc_iface_t *iface,
+                             const strvec_t *warnings, const ipc_stats_t *stats,
+                             const ipc_stats_t *baseline, uint64_t started_mono,
+                             uint64_t started_wall, int probe_rounds,
+                             const char *l3_subnet, int l3_hosts_probed,
+                             const strvec_t *temp_routes, const ipc_stats_t *total_stats,
+                             int cleared_count, const char *service_json,
+                             strbuf_t *sb);
+void   ipc_error_json(const char *msg, const char *service_json, strbuf_t *sb);
+
+/* ---------- l3scan.c ---------- */
+bool   ipc_parse_l3_targets(const char *spec, strvec_t *ips_out, char *err, size_t err_sz);
+void   ipc_extract_subnet_broadcasts(const char *spec, strvec_t *bcasts_out);
+void   temp_route_init(temp_route_mgr_t *mgr, const ipc_iface_t *iface,
+                       const char *subnet_spec, const char *gateway, bool add_temp_ip);
+bool   temp_route_setup(temp_route_mgr_t *mgr, strvec_t *warnings, char *err, size_t err_sz);
+void   temp_route_cleanup(temp_route_mgr_t *mgr);
+void   temp_route_free(temp_route_mgr_t *mgr);
+void   temp_route_cleanup_all_active(void);
+uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_t *probes,
+                                   const strvec_t *targets, size_t start_idx, size_t batch_len,
+                                   const char *local_ip, const strvec_t *skip_ips,
+                                   const ipc_config_t *cfg, strvec_t *warnings);
+size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
+                                 const strvec_t *skip_ips, ipc_device_t **out_list,
+                                 size_t max_out, int max_workers);
+
+/* ---------- engine.c ---------- */
+ipc_engine_t *ipc_engine_create(const ipc_config_t *initial_cfg);
+void          ipc_engine_destroy(ipc_engine_t *eng);
+void          ipc_engine_list_interfaces_json(ipc_engine_t *eng, strbuf_t *sb);
+void          ipc_engine_get_config_json(ipc_engine_t *eng, strbuf_t *sb);
+void          ipc_engine_health_json(ipc_engine_t *eng, strbuf_t *sb);
+bool          ipc_engine_start(ipc_engine_t *eng, const jval_t *updates, strbuf_t *sb);
+bool          ipc_engine_stop(ipc_engine_t *eng, strbuf_t *sb);
+bool          ipc_engine_update_config(ipc_engine_t *eng, const jval_t *updates,
+                                       bool auto_start, strbuf_t *sb);
+void          ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb);
+bool          ipc_engine_scan(ipc_engine_t *eng, strbuf_t *sb);
+bool          ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
+                                 bool temp_route, const char *gateway, bool temp_ip,
+                                 strbuf_t *sb, int *http_status_out);
+bool          ipc_engine_clear(ipc_engine_t *eng, strbuf_t *sb);
+int           ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
+                                  const char *gateway, bool no_temp_route,
+                                  double timeout_sec, bool json_out, bool pretty);
+
+/* ---------- http.c ---------- */
+typedef struct ipc_http_server ipc_http_server_t;
+ipc_http_server_t *ipc_http_start(const char *host, int port, ipc_engine_t *engine,
+                                  const char *static_dir, bool access_log,
+                                  char *err, size_t err_sz);
+void               ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag);
+void               ipc_http_close(ipc_http_server_t *srv);
+
+#endif /* IPC_DISCOVERY_C_H */

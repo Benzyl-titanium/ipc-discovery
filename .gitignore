@@ -1,0 +1,4 @@
+src/*.o
+ipc-discovery-web
+ipc-discovery-web-*
+dist/

@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  native-build-and-asan:
+    name: Native Build & ASan/UBSan Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with strict warnings (-Wall -Wextra -Werror)
+        run: |
+          make clean
+          make CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11"
+          ./ipc-discovery-web --version
+          ./ipc-discovery-web --list-interfaces --json
+
+      - name: Build & run ASan/UBSan live HTTP smoke test
+        run: |
+          gcc -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 -Isrc \
+            src/util.c src/netif.c src/protocols.c src/cache.c src/l3scan.c src/engine.c src/http.c src/main.c \
+            -lpthread -o /tmp/ipc-discovery-web-asan
+
+          python3 - <<'PY'
+          import http.client, json, signal, subprocess, time
+
+          port = 18088
+          proc = subprocess.Popen(
+              ["/tmp/ipc-discovery-web-asan", "--host", "127.0.0.1", "--port", str(port),
+               "--static-dir", "static", "--scan-wait", "1"],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+          )
+          try:
+              for _ in range(40):
+                  try:
+                      c = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                      c.request("GET", "/api/health")
+                      r = c.getresponse(); r.read(); c.close()
+                      if r.status == 200:
+                          break
+                  except Exception:
+                      time.sleep(0.1)
+
+              def req(method, path, body=None):
+                  c = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+                  hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                  data = json.dumps(body).encode() if body is not None else None
+                  c.request(method, path, body=data, headers=hdrs)
+                  r = c.getresponse()
+                  raw = r.read()
+                  c.close()
+                  return r.status, raw
+
+              st, raw = req("GET", "/api/health"); assert st == 200 and json.loads(raw)["ok"]
+              st, raw = req("GET", "/api/interfaces"); assert st == 200 and json.loads(raw)["ok"]
+              st, raw = req("GET", "/api/config"); assert st == 200 and json.loads(raw)["ok"]
+              st, raw = req("GET", "/api/status"); assert st == 200 and json.loads(raw)["ok"]
+              st, raw = req("GET", "/"); assert st == 200 and b"IPC" in raw
+              st, raw = req("GET", "/../Makefile"); assert st == 403
+              st, raw = req("POST", "/api/l3-scan", {"subnet": ""}); assert st == 400
+              st, raw = req("POST", "/api/service/stop", {}); assert st == 200
+              st, raw = req("POST", "/api/service/start", {}); assert st == 200
+              print("ASan/UBSan smoke test passed!")
+          finally:
+              proc.send_signal(signal.SIGTERM)
+              out, err = proc.communicate(timeout=10)
+              if proc.returncode != 0:
+                  print("STDOUT:", out)
+                  print("STDERR:", err)
+                  raise SystemExit(f"Non-zero exit: {proc.returncode}")
+          PY
+
+  cross-compile-check:
+    name: Cross-Compile (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-linux-musl
+          - arch: aarch64
+            target: aarch64-linux-musl
+          - arch: armv7
+            target: arm-linux-musleabihf
+          - arch: mipsel
+            target: mipsel-linux-musleabi
+          - arch: riscv64
+            target: riscv64-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Build static musl binary for ${{ matrix.arch }}
+        run: |
+          make clean
+          make CC="zig cc -target ${{ matrix.target }}" STATIC=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -s"
+          file ./ipc-discovery-web
+          ls -lh ./ipc-discovery-web

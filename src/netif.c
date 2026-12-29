@@ -1,0 +1,623 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "ipc.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static bool ioctl_ipv4(const char *iface, unsigned long req, char out[46])
+{
+    out[0] = '\0';
+    if (!iface || !*iface || strlen(iface) >= IFNAMSIZ) return false;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    ipc_strlcpy(ifr.ifr_name, iface, IFNAMSIZ);
+    bool ok = false;
+    if (ioctl(fd, req, &ifr) == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+        if (inet_ntop(AF_INET, &sin->sin_addr, out, 46)) ok = true;
+    }
+    close(fd);
+    return ok;
+}
+
+static bool ioctl_flags(const char *iface, short *flags_out)
+{
+    if (!iface || !*iface || strlen(iface) >= IFNAMSIZ) return false;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    ipc_strlcpy(ifr.ifr_name, iface, IFNAMSIZ);
+    bool ok = (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0);
+    if (ok && flags_out) *flags_out = ifr.ifr_flags;
+    close(fd);
+    return ok;
+}
+
+static void calc_broadcast(const char *addr, const char *mask, char out[46])
+{
+    struct in_addr a, m, b;
+    if (inet_pton(AF_INET, addr, &a) == 1 && inet_pton(AF_INET, mask, &m) == 1) {
+        b.s_addr = a.s_addr | (~m.s_addr);
+        if (inet_ntop(AF_INET, &b, out, 46)) return;
+    }
+    ipc_strlcpy(out, "255.255.255.255", 46);
+}
+
+static void read_iface_mac(const char *iface, char out[18])
+{
+    out[0] = '\0';
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/address", iface);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char buf[64];
+    if (fgets(buf, sizeof(buf), fp)) {
+        ipc_trim(buf);
+        ipc_normalize_mac(buf, out);
+    }
+    fclose(fp);
+}
+
+bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz)
+{
+    memset(out, 0, sizeof(*out));
+    if (!name || !*name || strlen(name) >= IFNAMSIZ) {
+        if (err) snprintf(err, err_sz, "invalid interface name: %s", name ? name : "");
+        return false;
+    }
+    short flags = 0;
+    if (!ioctl_flags(name, &flags)) {
+        if (err) snprintf(err, err_sz, "cannot inspect interface %s: %s", name, strerror(errno));
+        return false;
+    }
+    if (!(flags & IFF_UP)) {
+        if (err) snprintf(err, err_sz, "interface %s is down", name);
+        return false;
+    }
+    if (flags & IFF_LOOPBACK) {
+        if (err) snprintf(err, err_sz, "interface %s is loopback", name);
+        return false;
+    }
+    if (!ioctl_ipv4(name, SIOCGIFADDR, out->address) || !strcmp(out->address, "0.0.0.0")) {
+        if (err) snprintf(err, err_sz, "interface %s has no usable IPv4 address", name);
+        return false;
+    }
+    if (!ioctl_ipv4(name, SIOCGIFNETMASK, out->netmask)) {
+        ipc_strlcpy(out->netmask, "255.255.255.0", sizeof(out->netmask));
+    }
+    if (!ioctl_ipv4(name, SIOCGIFBRDADDR, out->broadcast) || !strcmp(out->broadcast, "0.0.0.0")) {
+        calc_broadcast(out->address, out->netmask, out->broadcast);
+    }
+    ipc_strlcpy(out->name, name, sizeof(out->name));
+    read_iface_mac(name, out->mac);
+    return true;
+}
+
+static int iface_name_cmp(const void *a, const void *b)
+{
+    const ipc_iface_t *ia = (const ipc_iface_t *)a;
+    const ipc_iface_t *ib = (const ipc_iface_t *)b;
+    return strcmp(ia->name, ib->name);
+}
+
+size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
+{
+    DIR *dir = opendir("/sys/class/net");
+    if (!dir) return 0;
+    size_t count = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL && count < max_out) {
+        if (de->d_name[0] == '.' || !strcmp(de->d_name, "lo")) continue;
+        ipc_iface_t item;
+        if (ipc_interface_details(de->d_name, &item, NULL, 0)) {
+            out[count++] = item;
+        }
+    }
+    closedir(dir);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    return count;
+}
+
+static int iface_rank(const char *name, int *subrank)
+{
+    static const char *const preferred[] = { "eth0", "eno1", "enp0s3", "br0", "br-lan", "lan", NULL };
+    *subrank = 0;
+    for (int i = 0; preferred[i]; i++) {
+        if (!strcmp(name, preferred[i])) { *subrank = i; return 0; }
+    }
+    if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2)) return 1;
+    if (!strncmp(name, "br", 2)) return 2;
+    if (!strncmp(name, "wl", 2)) return 3;
+    if (!strncmp(name, "docker", 6) || !strncmp(name, "veth", 4) || !strncmp(name, "virbr", 5) ||
+        !strncmp(name, "cni", 3) || !strncmp(name, "flannel", 7) || !strncmp(name, "tailscale", 9) ||
+        !strncmp(name, "tun", 3) || !strncmp(name, "tap", 3) || !strncmp(name, "wg", 2) ||
+        !strncmp(name, "zt", 2)) return 8;
+    if (!strncmp(name, "wan", 3) || !strncmp(name, "wwan", 4) || !strncmp(name, "ppp", 3)) return 9;
+    return 5;
+}
+
+bool ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, size_t err_sz)
+{
+    if (requested && *requested) {
+        return ipc_interface_details(requested, out, err, err_sz);
+    }
+    ipc_iface_t list[MAX_IFACES];
+    size_t n = ipc_available_interfaces(list, MAX_IFACES);
+    if (n == 0) {
+        if (err) ipc_strlcpy(err, "no UP, non-loopback interface with an IPv4 address was found", err_sz);
+        return false;
+    }
+    size_t best = 0;
+    int best_sub = 0;
+    int best_r = iface_rank(list[0].name, &best_sub);
+    for (size_t i = 1; i < n; i++) {
+        int sub = 0;
+        int r = iface_rank(list[i].name, &sub);
+        if (r < best_r || (r == best_r && (sub < best_sub || (sub == best_sub && strcmp(list[i].name, list[best].name) < 0)))) {
+            best = i;
+            best_r = r;
+            best_sub = sub;
+        }
+    }
+    *out = list[best];
+    return true;
+}
+
+static void bind_to_device(int fd, const char *iface, strvec_t *warnings)
+{
+#ifdef SO_BINDTODEVICE
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)(strlen(iface) + 1)) != 0) {
+        if (errno == EPERM || errno == EACCES) {
+            ipc_warning_once(warnings, "SO_BINDTODEVICE 未授权（非 root 模式）：已退回标准多播/路由绑定");
+        } else {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "SO_BINDTODEVICE(%s) failed: %s", iface, strerror(errno));
+            ipc_warning_once(warnings, msg);
+        }
+    }
+#else
+    (void)fd; (void)iface; (void)warnings;
+#endif
+}
+
+static void set_nonblock_cloexec(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+}
+
+static int make_udp_socket(const char *iface, const char *local_ip, uint16_t port,
+                           bool reuse_addr, bool fallback_ephemeral,
+                           const char *mcast_group, strvec_t *warnings, char *err, size_t err_sz)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        if (err) snprintf(err, err_sz, "socket(): %s", strerror(errno));
+        return -1;
+    }
+    int one = 1;
+    if (reuse_addr) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    int buf_sz = 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    bind_to_device(fd, iface, warnings);
+
+    struct in_addr local_addr;
+    inet_pton(AF_INET, local_ip, &local_addr);
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &local_addr, sizeof(local_addr));
+    unsigned char ttl = 1;
+    unsigned char loop = 0;
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (fallback_ephemeral) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Dahua UDP/%u could not be bound; using a temporary source port: %s",
+                     port, strerror(errno));
+            ipc_warning_once(warnings, msg);
+            sa.sin_port = 0;
+            if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                if (err) snprintf(err, err_sz, "bind(0): %s", strerror(errno));
+                close(fd);
+                return -1;
+            }
+        } else {
+            if (err) snprintf(err, err_sz, "bind(%u): %s", port, strerror(errno));
+            close(fd);
+            return -1;
+        }
+    }
+
+    if (mcast_group && *mcast_group) {
+        struct ip_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        inet_pton(AF_INET, mcast_group, &mreq.imr_multiaddr);
+        mreq.imr_interface = local_addr;
+        if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+            if (!fallback_ephemeral) {
+                if (err) snprintf(err, err_sz, "IP_ADD_MEMBERSHIP(%s): %s", mcast_group, strerror(errno));
+                close(fd);
+                return -1;
+            }
+        }
+    }
+
+    set_nonblock_cloexec(fd);
+    return fd;
+}
+
+static int make_layer2_socket(const char *iface, int *err_no)
+{
+    int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd < 0) {
+        if (err_no) *err_no = errno;
+        return -1;
+    }
+    unsigned int idx = if_nametoindex(iface);
+    if (idx == 0) {
+        if (err_no) *err_no = errno ? errno : ENODEV;
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ALL);
+    sll.sll_ifindex = (int)idx;
+    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) != 0) {
+        if (err_no) *err_no = errno;
+        close(fd);
+        return -1;
+    }
+    set_nonblock_cloexec(fd);
+    return fd;
+}
+
+static void add_sock_entry(ipc_sockset_t *socks, int fd, const char *name, bool is_l2)
+{
+    if (fd < 0 || socks->count >= MAX_SOCKETS) return;
+    socks->entries[socks->count].fd = fd;
+    ipc_strlcpy(socks->entries[socks->count].name, name, sizeof(socks->entries[0].name));
+    socks->entries[socks->count].is_layer2 = is_l2;
+    socks->count++;
+}
+
+bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
+                      ipc_sockset_t *socks, strvec_t *warnings, char *err, size_t err_sz)
+{
+    memset(socks, 0, sizeof(*socks));
+    socks->onvif_fd = -1;
+    socks->sadp_fd = -1;
+    socks->dvrip_fd = -1;
+    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
+    socks->layer2_fd = -1;
+
+    if (!ipc_select_interface(cfg->interface, iface_out, err, err_sz)) {
+        return false;
+    }
+
+    char serr[160];
+    if (!cfg->no_onvif) {
+        int fd = make_udp_socket(iface_out->name, iface_out->address, WS_DISCOVERY_SOURCE_PORT,
+                                 true, false, NULL, warnings, serr, sizeof(serr));
+        if (fd >= 0) {
+            socks->onvif_fd = fd;
+            add_sock_entry(socks, fd, "onvif", false);
+        } else {
+            char msg[220];
+            snprintf(msg, sizeof(msg), "ONVIF listener UDP/%d could not be opened: %s",
+                     WS_DISCOVERY_SOURCE_PORT, serr);
+            ipc_warning_once(warnings, msg);
+        }
+    }
+
+    if (!cfg->no_sadp) {
+        int fd = make_udp_socket(iface_out->name, iface_out->address, SADP_PORT,
+                                 true, false, WS_DISCOVERY_GROUP, warnings, serr, sizeof(serr));
+        if (fd >= 0) {
+            socks->sadp_fd = fd;
+            add_sock_entry(socks, fd, "sadp", false);
+        } else {
+            char msg[220];
+            snprintf(msg, sizeof(msg), "SADP listener UDP/%d could not be opened: %s",
+                     SADP_PORT, serr);
+            ipc_warning_once(warnings, msg);
+        }
+    }
+
+    if (!cfg->no_dahua) {
+        int fd = make_udp_socket(iface_out->name, iface_out->address, DAHUA_DVRIP_SOURCE_PORT,
+                                 false, true, NULL, warnings, serr, sizeof(serr));
+        if (fd >= 0) {
+            socks->dvrip_fd = fd;
+            add_sock_entry(socks, fd, "dahua-dvrip", false);
+        } else {
+            char msg[220];
+            snprintf(msg, sizeof(msg), "Dahua DVRIP listener could not be opened: %s", serr);
+            ipc_warning_once(warnings, msg);
+        }
+
+        static const uint16_t dhip_src_ports[3] = { 37809, 37810, 37811 };
+        for (int i = 0; i < 3; i++) {
+            const char *mgroup = (dhip_src_ports[i] == 37810) ? DAHUA_DHIP_GROUP : NULL;
+            int dfd = make_udp_socket(iface_out->name, iface_out->address, dhip_src_ports[i],
+                                      false, true, mgroup, warnings, serr, sizeof(serr));
+            if (dfd >= 0) {
+                socks->dhip_fds[i] = dfd;
+                char sname[32];
+                snprintf(sname, sizeof(sname), "dahua-dhip-%u", dhip_src_ports[i]);
+                add_sock_entry(socks, dfd, sname, false);
+            } else {
+                char msg[220];
+                snprintf(msg, sizeof(msg), "Dahua DHIP listener UDP/%u could not be opened: %s",
+                         dhip_src_ports[i], serr);
+                ipc_warning_once(warnings, msg);
+            }
+        }
+    }
+
+    int l2_err = 0;
+    int l2fd = make_layer2_socket(iface_out->name, &l2_err);
+    if (l2fd >= 0) {
+        socks->layer2_fd = l2fd;
+        add_sock_entry(socks, l2fd, "layer2", true);
+    } else if (l2_err == EPERM || l2_err == EACCES) {
+        ipc_warning_once(warnings,
+            "AF_PACKET 未授权（非 root 模式）：无法实时嗅探 ARP/DHCP 帧，已自动切换为读取内核 /proc/net/arp 邻居表");
+    } else {
+        char msg[220];
+        snprintf(msg, sizeof(msg), "ARP/DHCP listener could not be opened: %s", strerror(l2_err));
+        ipc_warning_once(warnings, msg);
+    }
+
+    if (socks->count == 0) {
+        if (err) ipc_strlcpy(err, "no discovery listener could be opened", err_sz);
+        return false;
+    }
+    return true;
+}
+
+void ipc_close_sockets(ipc_sockset_t *socks)
+{
+    if (!socks) return;
+    for (size_t i = 0; i < socks->count; i++) {
+        if (socks->entries[i].fd >= 0) {
+            close(socks->entries[i].fd);
+            socks->entries[i].fd = -1;
+        }
+    }
+    socks->count = 0;
+    socks->onvif_fd = socks->sadp_fd = socks->dvrip_fd = socks->layer2_fd = -1;
+    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
+}
+
+static size_t format_onvif_probe(char *buf, size_t sz, const char *uuid, bool uniview)
+{
+    const char *body_name = uniview ? "UniviewProbe" : "Probe";
+    int n = snprintf(buf, sz,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<SOAP-ENV:Envelope "
+        "xmlns:SOAP-ENV=\"http://www.w3.org/2003/05/soap-envelope\" "
+        "xmlns:SOAP-ENC=\"http://www.w3.org/2003/05/soap-encoding\" "
+        "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
+        "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
+        "xmlns:xop=\"http://www.w3.org/2004/08/xop/include\" "
+        "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+        "xmlns:tns=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" "
+        "xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\" "
+        "xmlns:wsa5=\"http://www.w3.org/2005/08/addressing\">"
+        "<SOAP-ENV:Header>"
+        "<wsa:MessageID>urn:uuid:%s</wsa:MessageID>"
+        "<wsa:To SOAP-ENV:mustUnderstand=\"true\">"
+        "urn:schemas-xmlsoap-org:ws:2005:04:discovery"
+        "</wsa:To>"
+        "<wsa:Action SOAP-ENV:mustUnderstand=\"true\">"
+        "http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe"
+        "</wsa:Action>"
+        "</SOAP-ENV:Header>"
+        "<SOAP-ENV:Body>"
+        "<tns:%s><tns:Types>dn:NetworkVideoTransmitter</tns:Types></tns:%s>"
+        "</SOAP-ENV:Body>"
+        "</SOAP-ENV:Envelope>",
+        uuid, body_name, body_name);
+    return (n > 0 && (size_t)n < sz) ? (size_t)n : 0;
+}
+
+static size_t format_sadp_probe(char *buf, size_t sz, const char *uuid, int mode)
+{
+    int n = snprintf(buf, sz,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<Probe><Uuid>%s</Uuid><Types>inquiry</Types>"
+        "<ResponseMode>%d</ResponseMode></Probe>",
+        uuid, mode);
+    return (n > 0 && (size_t)n < sz) ? (size_t)n : 0;
+}
+
+static void write_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+void ipc_build_probes(ipc_probes_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    char u1[37], u2[37], u3[37], u4[37];
+    ipc_uuid4(u1, false);
+    ipc_uuid4(u2, false);
+    ipc_uuid4(u3, true);
+    ipc_uuid4(u4, true);
+
+    p->onvif_len = format_onvif_probe(p->onvif, sizeof(p->onvif), u1, false);
+    p->uniview_len = format_onvif_probe(p->uniview, sizeof(p->uniview), u2, true);
+    p->sadp_len = format_sadp_probe(p->sadp, sizeof(p->sadp), u3, 2);
+    p->sadp_unicast_len = format_sadp_probe(p->sadp_unicast, sizeof(p->sadp_unicast), u4, 1);
+
+    static const uint8_t dvrip_bytes[32] = {
+        0xa3,0x01,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+    };
+    memcpy(p->dvrip, dvrip_bytes, 32);
+    p->dvrip_len = 32;
+
+    const char *dhip_body = "{ \"method\" : \"DHDiscover.search\", \"params\" : { \"mac\" : \"\", \"uni\" : 1 } }\n";
+    uint32_t blen = (uint32_t)strlen(dhip_body);
+    memset(p->dhip, 0, sizeof(p->dhip));
+    write_le32(p->dhip + 0, DHIP_HEADER_SIZE);
+    memcpy(p->dhip + 4, "DHIP", 4);
+    write_le32(p->dhip + 16, blen);
+    write_le32(p->dhip + 24, blen);
+    memcpy(p->dhip + DHIP_HEADER_SIZE, dhip_body, blen);
+    p->dhip_len = DHIP_HEADER_SIZE + blen;
+}
+
+int ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t port,
+                  const char *label, strvec_t *warnings)
+{
+    if (fd < 0 || !buf || len == 0 || !ip) return 0;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1) return 0;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        ssize_t r = sendto(fd, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (r >= 0) return 1;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+            if (attempt < 2) {
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+                poll(&pfd, 1, 15);
+                continue;
+            }
+            return 0;
+        }
+        char msg[220];
+        snprintf(msg, sizeof(msg), "%s send failed: %s", label, strerror(errno));
+        ipc_warning_once(warnings, msg);
+        return 0;
+    }
+    return 0;
+}
+
+uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
+                        const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings)
+{
+    uint64_t sent = 0;
+    if (socks->onvif_fd >= 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->onvif, probes->onvif_len,
+                                        WS_DISCOVERY_GROUP, WS_DISCOVERY_PORT, "ONVIF multicast", warnings);
+        if (!cfg->no_uniview) {
+            sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->uniview, probes->uniview_len,
+                                            "255.255.255.255", WS_DISCOVERY_PORT, "Uniview broadcast", warnings);
+            if (!cfg->no_directed_broadcast && iface->broadcast[0] &&
+                strcmp(iface->broadcast, "255.255.255.255") != 0) {
+                sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->uniview, probes->uniview_len,
+                                                iface->broadcast, WS_DISCOVERY_PORT, "Uniview directed broadcast", warnings);
+            }
+        }
+    }
+    if (socks->sadp_fd >= 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp, probes->sadp_len,
+                                        WS_DISCOVERY_GROUP, SADP_PORT, "SADP multicast", warnings);
+    }
+    if (socks->dvrip_fd >= 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->dvrip_fd, probes->dvrip, probes->dvrip_len,
+                                        "255.255.255.255", DAHUA_DVRIP_PORT, "Dahua DVRIP broadcast", warnings);
+    }
+    static const struct { uint16_t dst_port; int repeat; } dhip_ep[3] = {
+        { 37810, 1 }, { 37820, 1 }, { 8087, 2 }
+    };
+    for (int i = 0; i < 3; i++) {
+        if (socks->dhip_fds[i] < 0) continue;
+        for (int r = 0; r < dhip_ep[i].repeat; r++) {
+            sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip, probes->dhip_len,
+                                            DAHUA_DHIP_GROUP, dhip_ep[i].dst_port, "Dahua DHIP multicast", warnings);
+        }
+    }
+    return sent;
+}
+
+size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
+                         ipc_device_t **out_list, size_t max_out, uint64_t now_ms)
+{
+    FILE *fp = fopen("/proc/net/arp", "r");
+    if (!fp) return 0;
+    char line[256];
+    size_t count = 0;
+    if (!fgets(line, sizeof(line), fp)) { fclose(fp); return 0; } /* skip header */
+    while (fgets(line, sizeof(line), fp) && count < max_out) {
+        char ip[64], hw[32], flags_s[32], mac_raw[64], mask[32], dev[64];
+        if (sscanf(line, "%63s %31s %31s %63s %31s %63s", ip, hw, flags_s, mac_raw, mask, dev) != 6)
+            continue;
+        if (iface_name && *iface_name && strcmp(dev, iface_name) != 0) continue;
+        unsigned long flags = strtoul(flags_s, NULL, 16);
+        if (!(flags & 0x2)) continue; /* ATF_COM */
+        char mac[18];
+        if (!ipc_normalize_mac(mac_raw, mac)) continue;
+        if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) continue;
+        if (local_mac && *local_mac && !strcmp(mac, local_mac)) continue;
+        if (!ipc_is_ipv4(ip) || !strcmp(ip, "0.0.0.0") ||
+            !strncmp(ip, "224.", 4) || !strncmp(ip, "239.", 4)) continue;
+        ipc_device_t *d = ipc_device_new("arp", ip, now_ms);
+        if (!d) continue;
+        ipc_strlcpy(d->ip, ip, sizeof(d->ip));
+        ipc_strlcpy(d->mac, mac, sizeof(d->mac));
+        out_list[count++] = d;
+    }
+    fclose(fp);
+    return count;
+}
+
+int ipc_acquire_lock(char *err, size_t err_sz)
+{
+    const char *path = (access("/run", W_OK) == 0) ? "/run/ipc-discovery.lock" : "/tmp/ipc-discovery.lock";
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err) snprintf(err, err_sz, "cannot open scan lock %s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        if (err) ipc_strlcpy(err, "another IP camera discovery scan is already running", err_sz);
+        return -1;
+    }
+    return fd;
+}
+
+void ipc_release_lock(int fd)
+{
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}

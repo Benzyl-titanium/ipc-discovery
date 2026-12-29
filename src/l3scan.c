@@ -1,0 +1,1368 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "ipc.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* ---------------- IPv4 Helpers ---------------- */
+
+static bool parse_ipv4_u32(const char *s, uint32_t *out)
+{
+    if (!ipc_is_ipv4(s)) return false;
+    struct in_addr a;
+    if (inet_pton(AF_INET, s, &a) != 1) return false;
+    *out = ntohl(a.s_addr);
+    return true;
+}
+
+static void u32_to_ipv4(uint32_t ip, char out[46])
+{
+    struct in_addr a = { .s_addr = htonl(ip) };
+    inet_ntop(AF_INET, &a, out, 46);
+}
+
+static bool is_bad_l3_ip(uint32_t ip)
+{
+    uint8_t b0 = (uint8_t)(ip >> 24);
+    if (ip == 0 || ip == 0xFFFFFFFFU) return true;
+    if (b0 == 127) return true;            /* loopback */
+    if (b0 >= 224 && b0 <= 239) return true; /* multicast */
+    return false;
+}
+
+static bool add_l3_ip(uint32_t ip, strvec_t *out, char *err, size_t err_sz)
+{
+    char s[46];
+    u32_to_ipv4(ip, s);
+    if (ip == 0xFFFFFFFFU) {
+        if (err) ipc_strlcpy(err, "三层扫描不支持全网受限广播地址 255.255.255.255", err_sz);
+        return false;
+    }
+    if (is_bad_l3_ip(ip)) {
+        if (err) snprintf(err, err_sz, "三层扫描不支持回环、组播或未指定地址: %s", s);
+        return false;
+    }
+    if (!sv_contains(out, s)) {
+        if (out->count >= MAX_L3_TARGET_IPS) {
+            if (err) snprintf(err, err_sz,
+                              "选定网段包含的主机数超过单次三层扫描上限 (%d 个 IP，约 /22 网段)，请缩小网段范围",
+                              MAX_L3_TARGET_IPS);
+            return false;
+        }
+        sv_add_unique(out, s);
+    }
+    return true;
+}
+
+bool ipc_parse_l3_targets(const char *spec, strvec_t *ips_out, char *err, size_t err_sz)
+{
+    sv_init(ips_out);
+    if (!spec) {
+        if (err) ipc_strlcpy(err, "必须指定三层扫描目标网段（例如 192.168.2.0/24 或 192.168.2.1-100）", err_sz);
+        return false;
+    }
+    char *copy = strdup(spec);
+    if (!copy) return false;
+    ipc_trim(copy);
+    if (!copy[0]) {
+        free(copy);
+        if (err) ipc_strlcpy(err, "必须指定三层扫描目标网段（例如 192.168.2.0/24 或 192.168.2.1-100）", err_sz);
+        return false;
+    }
+
+    bool ok = true;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",; \t\r\n", &save); tok && ok;
+         tok = strtok_r(NULL, ",; \t\r\n", &save)) {
+        char *slash = strchr(tok, '/');
+        char *dash = strchr(tok, '-');
+        if (slash) {
+            *slash = '\0';
+            uint32_t base = 0;
+            if (!parse_ipv4_u32(tok, &base)) {
+                if (err) snprintf(err, err_sz, "无效的 CIDR 网段 '%s/%s'", tok, slash + 1);
+                ok = false; break;
+            }
+            int plen = ipc_parse_int_str(slash + 1, -1);
+            if (plen < 0 || plen > 32) {
+                if (err) snprintf(err, err_sz, "无效的 CIDR 掩码长度 '/%s'", slash + 1);
+                ok = false; break;
+            }
+            if (plen < 22) {
+                if (err) snprintf(err, err_sz,
+                                  "网段 '%s/%d' 范围过大（掩码 /%d < /22），单次最多支持 /22（%d 台主机）",
+                                  tok, plen, plen, MAX_L3_TARGET_IPS);
+                ok = false; break;
+            }
+            uint32_t mask = (plen == 0) ? 0 : (~0U << (32 - plen));
+            uint32_t net = base & mask;
+            uint32_t bcast = net | (~mask);
+            uint32_t first = (plen <= 30) ? (net + 1) : net;
+            uint32_t last = (plen <= 30) ? (bcast - 1) : bcast;
+            for (uint64_t ip = first; ip <= last; ip++) {
+                if (!add_l3_ip((uint32_t)ip, ips_out, err, err_sz)) { ok = false; break; }
+            }
+        } else if (dash) {
+            *dash = '\0';
+            char *s_str = tok, *e_str = dash + 1;
+            ipc_trim(s_str);
+            ipc_trim(e_str);
+            uint32_t sip = 0, eip = 0;
+            if (!parse_ipv4_u32(s_str, &sip)) {
+                if (err) snprintf(err, err_sz, "无效的起始 IP '%s'", s_str);
+                ok = false; break;
+            }
+            if (!strchr(e_str, '.')) {
+                int lo = ipc_parse_int_str(e_str, -1);
+                if (lo < 0 || lo > 255) {
+                    if (err) snprintf(err, err_sz, "无效的结束主机号 '%s'", e_str);
+                    ok = false; break;
+                }
+                eip = (sip & 0xFFFFFF00U) | (uint32_t)lo;
+            } else if (!parse_ipv4_u32(e_str, &eip)) {
+                if (err) snprintf(err, err_sz, "无效的结束 IP '%s'", e_str);
+                ok = false; break;
+            }
+            if (eip < sip) {
+                if (err) snprintf(err, err_sz, "IP 范围结束地址不能小于起始地址");
+                ok = false; break;
+            }
+            uint64_t cnt = (uint64_t)eip - (uint64_t)sip + 1;
+            if (cnt > MAX_L3_TARGET_IPS) {
+                if (err) snprintf(err, err_sz, "IP 范围包含 %llu 个地址，超过上限 (%d)",
+                                  (unsigned long long)cnt, MAX_L3_TARGET_IPS);
+                ok = false; break;
+            }
+            for (uint64_t ip = sip; ip <= eip; ip++) {
+                if (!add_l3_ip((uint32_t)ip, ips_out, err, err_sz)) { ok = false; break; }
+            }
+        } else {
+            uint32_t ip = 0;
+            if (!parse_ipv4_u32(tok, &ip)) {
+                if (err) snprintf(err, err_sz, "无效的 IPv4 地址或网段 '%s'", tok);
+                ok = false; break;
+            }
+            if (!add_l3_ip(ip, ips_out, err, err_sz)) { ok = false; break; }
+        }
+    }
+
+    free(copy);
+    if (ok && ips_out->count == 0) {
+        if (err) ipc_strlcpy(err, "选定网段内没有可探测的主机 IP", err_sz);
+        ok = false;
+    }
+    if (!ok) sv_free(ips_out);
+    return ok;
+}
+
+void ipc_extract_subnet_broadcasts(const char *spec, strvec_t *bcasts_out)
+{
+    sv_init(bcasts_out);
+    if (!spec) return;
+    char *copy = strdup(spec);
+    if (!copy) return;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",; \t\r\n", &save); tok; tok = strtok_r(NULL, ",; \t\r\n", &save)) {
+        char *slash = strchr(tok, '/');
+        if (!slash) continue;
+        *slash = '\0';
+        uint32_t base = 0;
+        int plen = ipc_parse_int_str(slash + 1, -1);
+        if (plen < 22 || plen > 30 || !parse_ipv4_u32(tok, &base)) continue;
+        uint32_t mask = ~0U << (32 - plen);
+        uint32_t bcast = (base & mask) | (~mask);
+        if (bcast != 0xFFFFFFFFU) {
+            char s[46];
+            u32_to_ipv4(bcast, s);
+            sv_add_unique(bcasts_out, s);
+        }
+    }
+    free(copy);
+}
+
+/* ---------------- Temporary Route & Secondary IP Manager ---------------- */
+
+typedef struct {
+    uint32_t net;
+    int      prefixlen;
+} net_cidr_t;
+
+static size_t extract_l3_networks(const char *spec, net_cidr_t *out, size_t max_out)
+{
+    if (!spec) return 0;
+    char *copy = strdup(spec);
+    if (!copy) return 0;
+    size_t count = 0;
+    char *save = NULL;
+
+    for (char *tok = strtok_r(copy, ",; \t\r\n", &save); tok && count < max_out;
+         tok = strtok_r(NULL, ",; \t\r\n", &save)) {
+        uint32_t net = 0;
+        int plen = 24;
+        char *slash = strchr(tok, '/');
+        char *dash = strchr(tok, '-');
+        if (slash) {
+            *slash = '\0';
+            uint32_t base = 0;
+            plen = ipc_parse_int_str(slash + 1, -1);
+            if (plen < 22 || plen > 32 || !parse_ipv4_u32(tok, &base)) continue;
+            uint32_t mask = ~0U << (32 - plen);
+            net = base & mask;
+        } else if (dash) {
+            *dash = '\0';
+            uint32_t sip = 0, eip = 0;
+            if (!parse_ipv4_u32(tok, &sip)) continue;
+            char *es = dash + 1;
+            if (!strchr(es, '.')) {
+                int lo = ipc_parse_int_str(es, -1);
+                if (lo < 0 || lo > 255) continue;
+                eip = (sip & 0xFFFFFF00U) | (uint32_t)lo;
+            } else if (!parse_ipv4_u32(es, &eip)) {
+                continue;
+            }
+            if ((sip & 0xFFFFFF00U) == (eip & 0xFFFFFF00U)) {
+                net = sip & 0xFFFFFF00U;
+                plen = 24;
+            } else {
+                /* Cover cross-/24 range with /22 or /24 blocks */
+                for (uint32_t cur = sip & 0xFFFFFF00U; cur <= (eip & 0xFFFFFF00U) && count < max_out; cur += 256) {
+                    bool dup = false;
+                    for (size_t k = 0; k < count; k++) {
+                        if (out[k].net == cur && out[k].prefixlen == 24) { dup = true; break; }
+                    }
+                    if (!dup) { out[count].net = cur; out[count].prefixlen = 24; count++; }
+                }
+                continue;
+            }
+        } else {
+            uint32_t ip = 0;
+            if (!parse_ipv4_u32(tok, &ip)) continue;
+            net = ip & 0xFFFFFF00U;
+            plen = 24;
+        }
+        bool dup = false;
+        for (size_t k = 0; k < count; k++) {
+            if (out[k].net == net && out[k].prefixlen == plen) { dup = true; break; }
+        }
+        if (!dup) { out[count].net = net; out[count].prefixlen = plen; count++; }
+    }
+    free(copy);
+    return count;
+}
+
+static bool arp_probe_ip_free(const char *iface_name, const char *target_ip,
+                              const char *sender_mac_hex, int timeout_ms)
+{
+    if (!iface_name || !target_ip || !sender_mac_hex || strlen(sender_mac_hex) != 17) return true;
+    uint8_t mac[6];
+    unsigned m0, m1, m2, m3, m4, m5;
+    if (sscanf(sender_mac_hex, "%x:%x:%x:%x:%x:%x", &m0, &m1, &m2, &m3, &m4, &m5) != 6) return true;
+    mac[0]=(uint8_t)m0; mac[1]=(uint8_t)m1; mac[2]=(uint8_t)m2;
+    mac[3]=(uint8_t)m3; mac[4]=(uint8_t)m4; mac[5]=(uint8_t)m5;
+
+    struct in_addr tip;
+    if (inet_pton(AF_INET, target_ip, &tip) != 1) return true;
+
+    unsigned int ifidx = if_nametoindex(iface_name);
+    if (ifidx == 0) return true;
+
+    int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+    if (fd < 0) return true;
+
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ARP);
+    sll.sll_ifindex = (int)ifidx;
+    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) != 0) { close(fd); return true; }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+
+    uint8_t frame[42];
+    memset(frame, 0, sizeof(frame));
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, mac, 6);
+    frame[12] = 0x08; frame[13] = 0x06;
+    /* ARP request: sender IP = 0.0.0.0 (RFC 5227 probe), target IP = candidate */
+    frame[14] = 0x00; frame[15] = 0x01; /* HTYPE=1 */
+    frame[16] = 0x08; frame[17] = 0x00; /* PTYPE=IPv4 */
+    frame[18] = 6;    frame[19] = 4;
+    frame[20] = 0x00; frame[21] = 0x01; /* OP=REQUEST */
+    memcpy(frame + 22, mac, 6);
+    memset(frame + 28, 0, 4);
+    memset(frame + 32, 0, 6);
+    memcpy(frame + 38, &tip.s_addr, 4);
+
+    if (send(fd, frame, sizeof(frame), 0) < 0) { close(fd); return true; }
+
+    bool is_free = true;
+    uint64_t deadline = ipc_mono_ms() + (uint64_t)timeout_ms;
+    uint8_t rbuf[512];
+    while (1) {
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc <= 0) break;
+        ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
+        if (n < 42) continue;
+        uint16_t etype = (uint16_t)((rbuf[12] << 8) | rbuf[13]);
+        size_t off = 14;
+        if (etype == 0x8100 || etype == 0x88A8) {
+            if (n < 46) continue;
+            etype = (uint16_t)((rbuf[16] << 8) | rbuf[17]);
+            off = 18;
+        }
+        if (etype != 0x0806) continue;
+        const uint8_t *arp = rbuf + off;
+        uint16_t op = (uint16_t)((arp[6] << 8) | arp[7]);
+        if (op == 2 && memcmp(arp + 14, &tip.s_addr, 4) == 0 && memcmp(arp + 8, mac, 6) != 0) {
+            is_free = false;
+            break;
+        }
+    }
+    close(fd);
+    return is_free;
+}
+
+static bool pick_temp_source_ip(net_cidr_t net, const char *iface_name, const char *local_mac,
+                                const strvec_t *existing_arp_ips, char out[46])
+{
+    out[0] = '\0';
+    if (net.prefixlen > 30) return false;
+    uint32_t mask = ~0U << (32 - net.prefixlen);
+    uint32_t bcast = net.net | (~mask);
+    static const uint32_t offsets[] = { 2, 3, 6, 16, 26 };
+    char first_cand[46] = "";
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        if (bcast <= offsets[i]) continue;
+        uint32_t cand = bcast - offsets[i];
+        if (cand <= net.net || cand >= bcast) continue;
+        char cstr[46];
+        u32_to_ipv4(cand, cstr);
+        if (sv_contains(existing_arp_ips, cstr)) continue;
+        if (!first_cand[0]) ipc_strlcpy(first_cand, cstr, sizeof(first_cand));
+        if (arp_probe_ip_free(iface_name, cstr, local_mac, 180)) {
+            ipc_strlcpy(out, cstr, 46);
+            return true;
+        }
+    }
+    if (first_cand[0]) { ipc_strlcpy(out, first_cand, 46); return true; }
+    return false;
+}
+
+static pthread_mutex_t g_route_mgr_lock = PTHREAD_MUTEX_INITIALIZER;
+static temp_route_mgr_t *g_active_mgrs[16];
+static size_t g_active_mgr_count = 0;
+
+static void register_active_mgr(temp_route_mgr_t *m)
+{
+    pthread_mutex_lock(&g_route_mgr_lock);
+    if (g_active_mgr_count < 16) g_active_mgrs[g_active_mgr_count++] = m;
+    pthread_mutex_unlock(&g_route_mgr_lock);
+}
+
+static void unregister_active_mgr(temp_route_mgr_t *m)
+{
+    pthread_mutex_lock(&g_route_mgr_lock);
+    for (size_t i = 0; i < g_active_mgr_count; i++) {
+        if (g_active_mgrs[i] == m) {
+            memmove(&g_active_mgrs[i], &g_active_mgrs[i + 1],
+                    (g_active_mgr_count - i - 1) * sizeof(temp_route_mgr_t *));
+            g_active_mgr_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_route_mgr_lock);
+}
+
+void temp_route_cleanup_all_active(void)
+{
+    pthread_mutex_lock(&g_route_mgr_lock);
+    temp_route_mgr_t *copy[16];
+    size_t n = g_active_mgr_count;
+    memcpy(copy, g_active_mgrs, n * sizeof(temp_route_mgr_t *));
+    pthread_mutex_unlock(&g_route_mgr_lock);
+    for (size_t i = 0; i < n; i++) temp_route_cleanup(copy[i]);
+}
+
+void temp_route_init(temp_route_mgr_t *mgr, const ipc_iface_t *iface,
+                     const char *subnet_spec, const char *gateway, bool add_temp_ip)
+{
+    memset(mgr, 0, sizeof(*mgr));
+    if (iface) mgr->iface = *iface;
+    if (subnet_spec) ipc_strlcpy(mgr->subnet_spec, subnet_spec, sizeof(mgr->subnet_spec));
+    if (gateway) {
+        ipc_strlcpy(mgr->gateway, gateway, sizeof(mgr->gateway));
+        ipc_trim(mgr->gateway);
+    }
+    mgr->add_temp_ip = add_temp_ip;
+    sv_init(&mgr->temp_ips);
+    sv_init(&mgr->applied_items);
+}
+
+static bool route_exists_in_output(const char *route_out, const char *net_cidr)
+{
+    size_t clen = strlen(net_cidr);
+    const char *p = route_out;
+    while (p && *p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if ((llen == clen && !memcmp(p, net_cidr, clen)) ||
+            (llen > clen && !memcmp(p, net_cidr, clen) && p[clen] == ' ')) {
+            return true;
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return false;
+}
+
+static bool dev_has_ip_in_net(const char *addr_out, net_cidr_t net)
+{
+    uint32_t mask = ~0U << (32 - net.prefixlen);
+    const char *p = addr_out;
+    while ((p = strstr(p, "inet ")) != NULL) {
+        p += 5;
+        char ip[46];
+        size_t n = 0;
+        while (*p && *p != '/' && !isspace((unsigned char)*p) && n + 1 < sizeof(ip))
+            ip[n++] = *p++;
+        ip[n] = '\0';
+        uint32_t v = 0;
+        if (parse_ipv4_u32(ip, &v) && (v & mask) == net.net) return true;
+    }
+    return false;
+}
+
+bool temp_route_setup(temp_route_mgr_t *mgr, strvec_t *warnings, char *err, size_t err_sz)
+{
+    if (!mgr->iface.name[0]) return true;
+    if (!ipc_is_root()) {
+        ipc_warning_once(warnings,
+            "非 root 权限无法创建临时内核路由/辅助 IP（需 root 或 CAP_NET_ADMIN）；当前仅依赖系统已有路由");
+        return true;
+    }
+
+    if (mgr->gateway[0]) {
+        uint32_t gw = 0;
+        if (!parse_ipv4_u32(mgr->gateway, &gw) || is_bad_l3_ip(gw)) {
+            if (err) snprintf(err, err_sz, "无效的临时路由网关地址: %s", mgr->gateway);
+            return false;
+        }
+    }
+
+    const char *ip_bin = ipc_find_ip_bin();
+    if (!ip_bin) {
+        ipc_warning_once(warnings, "未找到 ip 命令 (iproute2)，无法配置临时路由/辅助 IP");
+        return true;
+    }
+
+    uint32_t local_ip = 0, local_mask = 0;
+    bool has_local_net = parse_ipv4_u32(mgr->iface.address, &local_ip) &&
+                         parse_ipv4_u32(mgr->iface.netmask, &local_mask);
+    uint32_t local_net = local_ip & local_mask;
+
+    char *addr_out = calloc(1, 8192);
+    char *route_out = calloc(1, 16384);
+    if (!addr_out || !route_out) { free(addr_out); free(route_out); return true; }
+
+    char *argv_addr[] = { (char *)ip_bin, "-4", "-o", "addr", "show", "dev", mgr->iface.name, NULL };
+    char *argv_route[] = { (char *)ip_bin, "-4", "route", "show", NULL };
+    ipc_run_cmd_argv(ip_bin, argv_addr, addr_out, 8192, NULL, 0, 2500);
+    ipc_run_cmd_argv(ip_bin, argv_route, route_out, 16384, NULL, 0, 2500);
+
+    /* Existing ARP IPs */
+    strvec_t existing_arp;
+    sv_init(&existing_arp);
+    ipc_device_t *arp_devs[256];
+    size_t an = ipc_read_proc_arp(NULL, "", arp_devs, 256, ipc_now_ms());
+    for (size_t i = 0; i < an; i++) {
+        sv_add_unique(&existing_arp, arp_devs[i]->ip);
+        ipc_device_free(arp_devs[i]);
+    }
+
+    net_cidr_t nets[32];
+    size_t ncnt = extract_l3_networks(mgr->subnet_spec, nets, 32);
+    register_active_mgr(mgr);
+
+    for (size_t i = 0; i < ncnt && mgr->change_count < 32; i++) {
+        uint32_t nmask = ~0U << (32 - nets[i].prefixlen);
+        /* Skip if covered by primary interface subnet */
+        if (has_local_net && (nets[i].net & local_mask) == local_net && nmask >= local_mask) {
+            continue;
+        }
+        char nstr[46], cidr[64], cmd_err[256];
+        u32_to_ipv4(nets[i].net, nstr);
+        snprintf(cidr, sizeof(cidr), "%s/%d", nstr, nets[i].prefixlen);
+
+        if (mgr->gateway[0]) {
+            if (route_exists_in_output(route_out, cidr)) continue;
+            char *av[] = { (char *)ip_bin, "route", "add", cidr, "via", mgr->gateway,
+                           "dev", mgr->iface.name, "metric", "2048", NULL };
+            int rc = ipc_run_cmd_argv(ip_bin, av, NULL, 0, cmd_err, sizeof(cmd_err), 3000);
+            if (rc == 0) {
+                temp_net_change_t *ch = &mgr->changes[mgr->change_count++];
+                ipc_strlcpy(ch->cidr, cidr, sizeof(ch->cidr));
+                ipc_strlcpy(ch->dev, mgr->iface.name, sizeof(ch->dev));
+                ipc_strlcpy(ch->gw, mgr->gateway, sizeof(ch->gw));
+                ch->is_addr = false;
+                ch->is_link_route = false;
+                char label[160];
+                snprintf(label, sizeof(label), "route %s via %s dev %s", cidr, mgr->gateway, mgr->iface.name);
+                sv_add_unique(&mgr->applied_items, label);
+            } else if (!strstr(cmd_err, "File exists")) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "添加临时网关路由 %s via %s 失败: %s", cidr, mgr->gateway, cmd_err);
+                ipc_warning_once(warnings, msg);
+            }
+        } else {
+            bool added_ip_ok = false;
+            if (mgr->add_temp_ip && nets[i].prefixlen <= 30) {
+                if (dev_has_ip_in_net(addr_out, nets[i])) {
+                    added_ip_ok = true;
+                } else {
+                    char cand[46];
+                    if (pick_temp_source_ip(nets[i], mgr->iface.name, mgr->iface.mac, &existing_arp, cand)) {
+                        char ac[64];
+                        snprintf(ac, sizeof(ac), "%s/%d", cand, nets[i].prefixlen);
+                        char *av[] = { (char *)ip_bin, "addr", "add", ac, "brd", "+", "dev", mgr->iface.name, NULL };
+                        int rc = ipc_run_cmd_argv(ip_bin, av, NULL, 0, cmd_err, sizeof(cmd_err), 3000);
+                        if (rc == 0) {
+                            temp_net_change_t *ch = &mgr->changes[mgr->change_count++];
+                            ipc_strlcpy(ch->cidr, ac, sizeof(ch->cidr));
+                            ipc_strlcpy(ch->dev, mgr->iface.name, sizeof(ch->dev));
+                            ch->is_addr = true;
+                            sv_add_unique(&mgr->temp_ips, cand);
+                            char label[160];
+                            snprintf(label, sizeof(label), "temp-ip %s dev %s", ac, mgr->iface.name);
+                            sv_add_unique(&mgr->applied_items, label);
+                            added_ip_ok = true;
+                        } else if (!strstr(cmd_err, "File exists")) {
+                            char msg[512];
+                            snprintf(msg, sizeof(msg), "添加临时辅助 IP %s 失败: %s", ac, cmd_err);
+                            ipc_warning_once(warnings, msg);
+                        }
+                    }
+                }
+            }
+            if (!added_ip_ok && mgr->change_count < 32 && !route_exists_in_output(route_out, cidr)) {
+                char *av[] = { (char *)ip_bin, "route", "add", cidr, "dev", mgr->iface.name,
+                               "scope", "link", "metric", "2048", NULL };
+                int rc = ipc_run_cmd_argv(ip_bin, av, NULL, 0, cmd_err, sizeof(cmd_err), 3000);
+                if (rc == 0) {
+                    temp_net_change_t *ch = &mgr->changes[mgr->change_count++];
+                    ipc_strlcpy(ch->cidr, cidr, sizeof(ch->cidr));
+                    ipc_strlcpy(ch->dev, mgr->iface.name, sizeof(ch->dev));
+                    ch->is_addr = false;
+                    ch->is_link_route = true;
+                    char label[160];
+                    snprintf(label, sizeof(label), "route %s dev %s scope link", cidr, mgr->iface.name);
+                    sv_add_unique(&mgr->applied_items, label);
+                } else if (!strstr(cmd_err, "File exists")) {
+                    char msg[512];
+                    snprintf(msg, sizeof(msg), "添加临时直连路由 %s dev %s 失败: %s", cidr, mgr->iface.name, cmd_err);
+                    ipc_warning_once(warnings, msg);
+                }
+            }
+        }
+    }
+
+    sv_free(&existing_arp);
+    free(addr_out);
+    free(route_out);
+    return true;
+}
+
+void temp_route_cleanup(temp_route_mgr_t *mgr)
+{
+    if (!mgr || mgr->cleaned) return;
+    mgr->cleaned = true;
+    const char *ip_bin = ipc_find_ip_bin();
+    if (ip_bin) {
+        for (size_t k = mgr->change_count; k > 0; k--) {
+            temp_net_change_t *ch = &mgr->changes[k - 1];
+            if (ch->is_addr) {
+                char *av[] = { (char *)ip_bin, "addr", "del", ch->cidr, "dev", ch->dev, NULL };
+                ipc_run_cmd_argv(ip_bin, av, NULL, 0, NULL, 0, 2500);
+            } else if (ch->is_link_route) {
+                char *av[] = { (char *)ip_bin, "route", "del", ch->cidr, "dev", ch->dev, NULL };
+                ipc_run_cmd_argv(ip_bin, av, NULL, 0, NULL, 0, 2500);
+            } else {
+                char *av[] = { (char *)ip_bin, "route", "del", ch->cidr, "via", ch->gw, "dev", ch->dev, NULL };
+                ipc_run_cmd_argv(ip_bin, av, NULL, 0, NULL, 0, 2500);
+            }
+        }
+    }
+    mgr->change_count = 0;
+    unregister_active_mgr(mgr);
+}
+
+void temp_route_free(temp_route_mgr_t *mgr)
+{
+    if (!mgr) return;
+    temp_route_cleanup(mgr);
+    sv_free(&mgr->temp_ips);
+    sv_free(&mgr->applied_items);
+}
+
+/* ---------------- L3 Unicast UDP Batch Probing ---------------- */
+
+uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_t *probes,
+                                   const strvec_t *targets, size_t start_idx, size_t batch_len,
+                                   const char *local_ip, const strvec_t *skip_ips,
+                                   const ipc_config_t *cfg, strvec_t *warnings)
+{
+    uint64_t sent = 0;
+    int dhip_fd = (socks->dhip_fds[0] >= 0) ? socks->dhip_fds[0] : socks->dhip_fds[1];
+    size_t end = start_idx + batch_len;
+    if (end > targets->count) end = targets->count;
+
+    for (size_t i = start_idx; i < end; i++) {
+        const char *ip = targets->items[i];
+        if (!ip || !*ip) continue;
+        if (local_ip && !strcmp(ip, local_ip)) continue;
+        if (skip_ips && sv_contains(skip_ips, ip)) continue;
+
+        if (socks->onvif_fd >= 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->onvif, probes->onvif_len,
+                                            ip, WS_DISCOVERY_PORT, "L3 ONVIF unicast", warnings);
+            if (!cfg->no_uniview) {
+                sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->uniview, probes->uniview_len,
+                                                ip, WS_DISCOVERY_PORT, "L3 Uniview unicast", warnings);
+            }
+        }
+        if (socks->sadp_fd >= 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp_unicast, probes->sadp_unicast_len,
+                                            ip, SADP_PORT, "L3 SADP unicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp, probes->sadp_len,
+                                            ip, SADP_PORT, "L3 SADP unicast", warnings);
+        }
+        if (socks->dvrip_fd >= 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->dvrip_fd, probes->dvrip, probes->dvrip_len,
+                                            ip, DAHUA_DVRIP_PORT, "L3 Dahua DVRIP unicast", warnings);
+        }
+        if (dhip_fd >= 0) {
+            sent += (uint64_t)ipc_sendto_nb(dhip_fd, probes->dhip, probes->dhip_len,
+                                            ip, 37810, "L3 Dahua DHIP unicast", warnings);
+        }
+    }
+    return sent;
+}
+
+/* ---------------- L3 HTTP / ONVIF / ISAPI / LAPI / Dahua / RTSP Probing ---------------- */
+
+static int tcp_connect_timeout(const char *ip, int port, int timeout_ms)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) { close(fd); return -1; }
+
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc == 0) return fd;
+    if (errno != EINPROGRESS) { close(fd); return -1; }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+    rc = poll(&pfd, 1, timeout_ms);
+    if (rc <= 0) { close(fd); return -1; }
+    int soerr = 0;
+    socklen_t slen = sizeof(soerr);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool send_all_timeout(int fd, const void *buf, size_t len, int timeout_ms)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    uint64_t deadline = ipc_mono_ms() + (uint64_t)timeout_ms;
+    while (sent < len) {
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) return false;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc <= 0) return false;
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+typedef struct {
+    int   status;
+    char  server[160];
+    char  www_auth[256];
+    char *body;
+    size_t body_len;
+} http_resp_t;
+
+static void http_resp_free(http_resp_t *r)
+{
+    free(r->body);
+    r->body = NULL;
+    r->body_len = 0;
+}
+
+static bool http_raw_request(const char *ip, int port, const char *method, const char *path,
+                             const char *body, const char *content_type, int timeout_ms,
+                             http_resp_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    int fd = tcp_connect_timeout(ip, port, timeout_ms);
+    if (fd < 0) return false;
+
+    strbuf_t req;
+    sb_init(&req);
+    size_t blen = body ? strlen(body) : 0;
+    sb_appendf(&req, "%s %s HTTP/1.1\r\nHost: %s", method, path, ip);
+    if (port != 80) sb_appendf(&req, ":%d", port);
+    sb_appendf(&req, "\r\nUser-Agent: IPCDiscovery/%s\r\nAccept: */*\r\nConnection: close\r\n", IPC_VERSION);
+    if (content_type && *content_type) sb_appendf(&req, "Content-Type: %s\r\n", content_type);
+    if (body) sb_appendf(&req, "Content-Length: %zu\r\n", blen);
+    sb_append(&req, "\r\n");
+    if (body && blen > 0) sb_append_n(&req, body, blen);
+
+    bool ok = send_all_timeout(fd, req.data, req.len, timeout_ms);
+    sb_free(&req);
+    if (!ok) { close(fd); return false; }
+
+    /* Read up to 36 KB response into heap buffer */
+    size_t max_read = 36864;
+    char *raw = malloc(max_read + 1);
+    if (!raw) { close(fd); return false; }
+    size_t got = 0;
+    uint64_t deadline = ipc_mono_ms() + (uint64_t)timeout_ms;
+    while (got < max_read) {
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc <= 0) break;
+        ssize_t n = recv(fd, raw + got, max_read - got, 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+            break;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    raw[got] = '\0';
+
+    if (got < 12 || strncasecmp(raw, "HTTP/", 5) != 0) {
+        free(raw);
+        return false;
+    }
+    const char *sp = strchr(raw, ' ');
+    if (!sp) { free(raw); return false; }
+    out->status = atoi(sp + 1);
+
+    char *hdr_end = strstr(raw, "\r\n\r\n");
+    size_t sep_len = 4;
+    if (!hdr_end) { hdr_end = strstr(raw, "\n\n"); sep_len = 2; }
+    size_t hdr_len = hdr_end ? (size_t)(hdr_end - raw) : got;
+
+    /* Extract Server and WWW-Authenticate headers */
+    char *line = raw;
+    char *limit = raw + hdr_len;
+    while (line < limit) {
+        char *eol = memchr(line, '\n', (size_t)(limit - line));
+        size_t llen = eol ? (size_t)(eol - line) : (size_t)(limit - line);
+        if (llen > 0 && line[llen - 1] == '\r') llen--;
+        if (llen > 7 && !strncasecmp(line, "server:", 7)) {
+            char tmp[160];
+            size_t vl = llen - 7;
+            if (vl >= sizeof(tmp)) vl = sizeof(tmp) - 1;
+            memcpy(tmp, line + 7, vl);
+            tmp[vl] = '\0';
+            ipc_trim(tmp);
+            ipc_strlcpy(out->server, tmp, sizeof(out->server));
+        } else if (llen > 17 && !strncasecmp(line, "www-authenticate:", 17)) {
+            char tmp[256];
+            size_t vl = llen - 17;
+            if (vl >= sizeof(tmp)) vl = sizeof(tmp) - 1;
+            memcpy(tmp, line + 17, vl);
+            tmp[vl] = '\0';
+            ipc_trim(tmp);
+            ipc_strlcpy(out->www_auth, tmp, sizeof(out->www_auth));
+        }
+        line = eol ? eol + 1 : limit;
+    }
+
+    if (hdr_end) {
+        const char *bstart = hdr_end + sep_len;
+        size_t bl = got - (size_t)(bstart - raw);
+        out->body = malloc(bl + 1);
+        if (out->body) {
+            memcpy(out->body, bstart, bl);
+            out->body[bl] = '\0';
+            out->body_len = bl;
+        }
+    }
+    free(raw);
+    return true;
+}
+
+static const char *SOAP_DATE_TIME =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetSystemDateAndTime/></s:Body></s:Envelope>";
+
+static const char *SOAP_CAPABILITIES =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities></s:Body></s:Envelope>";
+
+static const char *SOAP_SCOPES =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetScopes/></s:Body></s:Envelope>";
+
+static const char *SOAP_DEVICE_INFO =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetDeviceInformation/></s:Body></s:Envelope>";
+
+static const char *SOAP_NET_IFACES =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetNetworkInterfaces/></s:Body></s:Envelope>";
+
+static const char *SOAP_ENDPOINT_REF =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
+    "<s:Body><tds:GetEndpointReference/></s:Body></s:Envelope>";
+
+static const char *SOAP_CTYPE = "application/soap+xml; charset=utf-8";
+
+static void enrich_via_onvif_and_rtsp(ipc_device_t *dev, const char *ip, int port,
+                                      const oui_db_t *oui_db)
+{
+    http_resp_t r;
+
+    /* 1. GetScopes */
+    if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_SCOPES, SOAP_CTYPE, 750, &r)) {
+        if (r.status == 200 && r.body && strstr(r.body, "ScopeItem")) {
+            strvec_t items;
+            sv_init(&items);
+            ipc_xml_find_all(r.body, r.body_len, "ScopeItem", &items);
+            for (size_t i = 0; i < items.count; i++) {
+                ipc_parse_onvif_scopes(items.items[i], &dev->scopes, dev);
+            }
+            sv_free(&items);
+        }
+        http_resp_free(&r);
+    }
+
+    /* 2. GetDeviceInformation */
+    if (!dev->model[0] || !dev->serial[0] || !dev->firmware[0]) {
+        if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_DEVICE_INFO, SOAP_CTYPE, 750, &r)) {
+            if (r.status == 200 && r.body && strstr(r.body, "GetDeviceInformationResponse")) {
+                char buf[193];
+                if (!dev->manufacturer[0] && ipc_xml_find_first(r.body, r.body_len, "Manufacturer", buf, sizeof(buf))) {
+                    ipc_strlcpy(dev->manufacturer, buf, sizeof(dev->manufacturer));
+                    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                }
+                if (!dev->model[0] && ipc_xml_find_first(r.body, r.body_len, "Model", buf, sizeof(buf)))
+                    ipc_strlcpy(dev->model, buf, sizeof(dev->model));
+                if (!dev->firmware[0] && ipc_xml_find_first(r.body, r.body_len, "FirmwareVersion", buf, sizeof(buf)))
+                    ipc_strlcpy(dev->firmware, buf, sizeof(dev->firmware));
+                if (!dev->serial[0]) {
+                    if (ipc_xml_find_first(r.body, r.body_len, "SerialNumber", buf, sizeof(buf)) ||
+                        ipc_xml_find_first(r.body, r.body_len, "HardwareId", buf, sizeof(buf)))
+                        ipc_strlcpy(dev->serial, buf, sizeof(dev->serial));
+                }
+            }
+            http_resp_free(&r);
+        }
+    }
+
+    /* 3. GetNetworkInterfaces for MAC */
+    if (!dev->mac[0]) {
+        if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_NET_IFACES, SOAP_CTYPE, 750, &r)) {
+            if (r.status == 200 && r.body && strstr(r.body, "HwAddress")) {
+                char buf[64];
+                if (ipc_xml_find_first(r.body, r.body_len, "HwAddress", buf, sizeof(buf)))
+                    ipc_normalize_mac(buf, dev->mac);
+            }
+            http_resp_free(&r);
+        }
+    }
+
+    /* 4. GetEndpointReference (extract UUID & possible v1 UUID camera MAC) */
+    if (!dev->endpoint[0]) {
+        if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_ENDPOINT_REF, SOAP_CTYPE, 750, &r)) {
+            if (r.status == 200 && r.body && strstr(r.body, "Address")) {
+                char buf[257];
+                if (ipc_xml_find_first(r.body, r.body_len, "Address", buf, sizeof(buf))) {
+                    ipc_strlcpy(dev->endpoint, buf, sizeof(dev->endpoint));
+                    size_t bl = strlen(buf);
+                    if (!dev->mac[0] && bl >= 17 && buf[bl - 13] == '-') {
+                        char cand_mac[18];
+                        if (ipc_normalize_mac(buf + bl - 12, cand_mac)) {
+                            unsigned fb = (unsigned)strtoul(cand_mac, NULL, 16);
+                            if (!(fb & 1) && oui_db && oui_db_lookup(oui_db, cand_mac)[0]) {
+                                ipc_strlcpy(dev->mac, cand_mac, sizeof(dev->mac));
+                            }
+                        }
+                    }
+                }
+            }
+            http_resp_free(&r);
+        }
+    }
+
+    /* 5. GetCapabilities for XAddrs & RTSP URLs */
+    if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_CAPABILITIES, SOAP_CTYPE, 750, &r)) {
+        if (r.status == 200 && r.body && strstr(r.body, "Capabilities")) {
+            ipc_extract_rtsp_urls(r.body, &dev->rtsp_urls);
+            strvec_t xlist;
+            sv_init(&xlist);
+            ipc_xml_find_all(r.body, r.body_len, "XAddr", &xlist);
+            for (size_t i = 0; i < xlist.count; i++) {
+                if (!strncasecmp(xlist.items[i], "http://", 7) ||
+                    !strncasecmp(xlist.items[i], "https://", 8)) {
+                    sv_add_unique(&dev->xaddrs, xlist.items[i]);
+                }
+            }
+            sv_free(&xlist);
+        }
+        http_resp_free(&r);
+    }
+
+    /* 6. RTSP OPTIONS probe on TCP 554 */
+    if (dev->rtsp_port <= 0) {
+        int rfd = tcp_connect_timeout(ip, 554, 350);
+        if (rfd >= 0) {
+            char req[256];
+            int rn = snprintf(req, sizeof(req),
+                              "OPTIONS rtsp://%s:554/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: IPCDiscovery\r\n\r\n",
+                              ip);
+            if (rn > 0 && send_all_timeout(rfd, req, (size_t)rn, 400)) {
+                struct pollfd pfd = { .fd = rfd, .events = POLLIN };
+                if (poll(&pfd, 1, 450) > 0) {
+                    char rbuf[1024];
+                    ssize_t n = recv(rfd, rbuf, sizeof(rbuf) - 1, 0);
+                    if (n > 8) {
+                        rbuf[n] = '\0';
+                        if (!strncmp(rbuf, "RTSP/1.0", 8)) {
+                            dev->rtsp_port = 554;
+                            char *srv = strcasestr(rbuf, "\nserver:");
+                            if (srv && !dev->firmware[0]) {
+                                srv += 8;
+                                char *eol = strpbrk(srv, "\r\n");
+                                if (eol) *eol = '\0';
+                                ipc_trim(srv);
+                                bool has_digit = false;
+                                for (const char *p = srv; *p; p++) if (isdigit((unsigned char)*p)) has_digit = true;
+                                if (has_digit && strncasecmp(srv, "gsoap", 5) &&
+                                    strncasecmp(srv, "rtsp server", 11) && strncasecmp(srv, "live555", 7)) {
+                                    ipc_strlcpy(dev->firmware, srv, sizeof(dev->firmware));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            close(rfd);
+        }
+    }
+}
+
+static void extract_js_kv(const char *txt, const char *const keys[], char *out, size_t out_sz)
+{
+    if (!txt || !out || out[0]) return;
+    for (int i = 0; keys[i]; i++) {
+        const char *p = txt;
+        size_t kl = strlen(keys[i]);
+        while ((p = strstr(p, keys[i])) != NULL) {
+            p += kl;
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (*p != ':' && *p != '=') continue;
+            p++;
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (*p != '"' && *p != '\'') continue;
+            char q = *p++;
+            const char *start = p;
+            while (*p && *p != q && (isalnum((unsigned char)*p) || *p == '.' || *p == '_' || *p == '-')) p++;
+            if (*p == q && p > start && (size_t)(p - start) < out_sz) {
+                memcpy(out, start, (size_t)(p - start));
+                out[p - start] = '\0';
+                return;
+            }
+        }
+    }
+}
+
+static void probe_uniview_lapi_details(ipc_device_t *dev, const char *ip, int port)
+{
+    static const char *const paths[] = {
+        "/LAPI/V1.0/System/DeviceBasicInfo",
+        "/LAPI/V1.0/System/DeviceInfo",
+        "/LAPI/V1.0/System/Capabilities",
+        NULL
+    };
+    http_resp_t r;
+    for (int i = 0; paths[i]; i++) {
+        if (!http_raw_request(ip, port, "GET", paths[i], NULL, NULL, 750, &r)) continue;
+        if (r.status == 200 && r.body && strchr(r.body, '{')) {
+            jval_t *root = json_parse(r.body, r.body_len);
+            if (root && root->type == J_OBJECT) {
+                const jval_t *resp = jval_get(root, "Response");
+                const jval_t *data = jval_get(resp, "Data");
+                if (!data) data = jval_get(root, "Data");
+                if (data && data->type == J_OBJECT) {
+                    const char *v;
+                    if (!dev->model[0] && ((v = jval_str(jval_get(data, "DeviceModel"), NULL)) ||
+                                           (v = jval_str(jval_get(data, "Model"), NULL))))
+                        ipc_strlcpy(dev->model, v, sizeof(dev->model));
+                    if (!dev->name[0] && ((v = jval_str(jval_get(data, "DeviceName"), NULL)) ||
+                                          (v = jval_str(jval_get(data, "Name"), NULL))))
+                        ipc_strlcpy(dev->name, v, sizeof(dev->name));
+                    if (!dev->serial[0] && ((v = jval_str(jval_get(data, "SerialNumber"), NULL)) ||
+                                            (v = jval_str(jval_get(data, "SerialNo"), NULL))))
+                        ipc_strlcpy(dev->serial, v, sizeof(dev->serial));
+                    if (!dev->firmware[0] && ((v = jval_str(jval_get(data, "FirmwareVersion"), NULL)) ||
+                                              (v = jval_str(jval_get(data, "SoftwareVersion"), NULL))))
+                        ipc_strlcpy(dev->firmware, v, sizeof(dev->firmware));
+                    if (!dev->mac[0] && ((v = jval_str(jval_get(data, "MAC"), NULL)) ||
+                                         (v = jval_str(jval_get(data, "MacAddress"), NULL))))
+                        ipc_normalize_mac(v, dev->mac);
+                }
+            }
+            json_free(root);
+        }
+        http_resp_free(&r);
+    }
+
+    if (!dev->firmware[0] || !dev->model[0]) {
+        static const char *const js_paths[] = { "/program/Version.js", "/skin_config.json", "/config/oem.json", NULL };
+        static const char *const ver_keys[] = { "Version", "SoftwareVersion", "firmwareVersion", "version", NULL };
+        static const char *const mod_keys[] = { "DeviceModel", "ProductModel", "model", "deviceType", NULL };
+        for (int i = 0; js_paths[i]; i++) {
+            if (!http_raw_request(ip, port, "GET", js_paths[i], NULL, NULL, 600, &r)) continue;
+            if (r.status == 200 && r.body && !strcasestr(r.body, "<html")) {
+                extract_js_kv(r.body, ver_keys, dev->firmware, sizeof(dev->firmware));
+                extract_js_kv(r.body, mod_keys, dev->model, sizeof(dev->model));
+            }
+            http_resp_free(&r);
+        }
+    }
+}
+
+static void probe_hikvision_http_details(ipc_device_t *dev, const char *ip, int port)
+{
+    http_resp_t r;
+    if (http_raw_request(ip, port, "GET", "/SDK/activateStatus", NULL, NULL, 750, &r)) {
+        if (r.status == 200 && r.body && strchr(r.body, '<')) {
+            char buf[32];
+            if (ipc_xml_find_first(r.body, r.body_len, "Activated", buf, sizeof(buf))) {
+                dev->activated = ipc_parse_bool_str(buf);
+            }
+        }
+        http_resp_free(&r);
+    }
+    if (http_raw_request(ip, port, "GET", "/ISAPI/System/deviceInfo", NULL, NULL, 750, &r)) {
+        if (r.status == 200 && r.body && strchr(r.body, '<')) {
+            char buf[193];
+            if (ipc_xml_find_first(r.body, r.body_len, "model", buf, sizeof(buf)))
+                ipc_strlcpy(dev->model, buf, sizeof(dev->model));
+            if (ipc_xml_find_first(r.body, r.body_len, "deviceName", buf, sizeof(buf)))
+                ipc_strlcpy(dev->name, buf, sizeof(dev->name));
+            if (ipc_xml_find_first(r.body, r.body_len, "serialNumber", buf, sizeof(buf)))
+                ipc_strlcpy(dev->serial, buf, sizeof(dev->serial));
+            if (ipc_xml_find_first(r.body, r.body_len, "firmwareVersion", buf, sizeof(buf)))
+                ipc_strlcpy(dev->firmware, buf, sizeof(dev->firmware));
+            if (ipc_xml_find_first(r.body, r.body_len, "macAddress", buf, sizeof(buf)))
+                ipc_normalize_mac(buf, dev->mac);
+            if (ipc_xml_find_first(r.body, r.body_len, "deviceID", buf, sizeof(buf)))
+                ipc_strlcpy(dev->endpoint, buf, sizeof(dev->endpoint));
+        }
+        http_resp_free(&r);
+    }
+    if (dev->command_port <= 0) {
+        int cfd = tcp_connect_timeout(ip, 8000, 300);
+        if (cfd >= 0) { dev->command_port = 8000; close(cfd); }
+    }
+}
+
+static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64_t now_ms,
+                                                const oui_db_t *oui_db)
+{
+    int probe_fd = tcp_connect_timeout(ip, port, 450);
+    if (probe_fd < 0) return NULL;
+    close(probe_fd);
+
+    http_resp_t r;
+    bool got_isapi = http_raw_request(ip, port, "GET", "/ISAPI/System/status", NULL, NULL, 850, &r);
+    bool is_hik = false;
+    char saved_srv[160] = "", saved_auth[256] = "";
+    if (got_isapi) {
+        ipc_strlcpy(saved_srv, r.server, sizeof(saved_srv));
+        ipc_strlcpy(saved_auth, r.www_auth, sizeof(saved_auth));
+        bool srv_hik = strcasestr(r.server, "hikvision") || strcasestr(r.server, "dnvrs-webs") ||
+                       strcasestr(r.server, "app-webs") || strcasestr(r.server, "webserver");
+        bool body_hik = r.body && (strcasestr(r.body, "isapi") || strcasestr(r.body, "hikvision") ||
+                                   strcasestr(r.body, "<devicestatus"));
+        if ((srv_hik && (body_hik || r.status == 200 || r.status == 401)) ||
+            (r.body && (strcasestr(r.body, "hikvision.com") || strcasestr(r.body, "<devicestatus")))) {
+            is_hik = true;
+        }
+        http_resp_free(&r);
+    }
+
+    if (!is_hik && got_isapi) {
+        if (http_raw_request(ip, port, "GET", "/SDK/activateStatus", NULL, NULL, 850, &r)) {
+            if ((r.body && (strcasestr(r.body, "<activatestatus") || strcasestr(r.body, "hikvision"))) ||
+                strcasestr(r.server, "dnvrs-webs")) {
+                is_hik = true;
+            }
+            http_resp_free(&r);
+        }
+    }
+
+    if (is_hik) {
+        ipc_device_t *dev = ipc_device_new("hikvision-isapi", ip, now_ms);
+        if (!dev) return NULL;
+        ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+        ipc_strlcpy(dev->manufacturer, "Hikvision", sizeof(dev->manufacturer));
+        ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+        dev->http_port = port;
+        ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+        probe_hikvision_http_details(dev, ip, port);
+        enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+        return dev;
+    }
+
+    /* 2. Uniview LAPI */
+    if (http_raw_request(ip, port, "GET", "/LAPI/V1.0/System/DeviceBasicInfo", NULL, NULL, 850, &r)) {
+        bool is_unv = ((r.status == 200 || r.status == 401) && r.body &&
+                       (strcasestr(r.body, "responseurl") || strcasestr(r.body, "\"response\"") ||
+                        strcasestr(r.body, "/lapi/"))) ||
+                      strcasestr(r.server, "uniview") || (r.body && strcasestr(r.body, "ezstation"));
+        http_resp_free(&r);
+        if (is_unv) {
+            ipc_device_t *dev = ipc_device_new("uniview-lapi", ip, now_ms);
+            if (!dev) return NULL;
+            ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+            ipc_strlcpy(dev->manufacturer, "Uniview", sizeof(dev->manufacturer));
+            ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+            dev->http_port = port;
+            ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+            probe_uniview_lapi_details(dev, ip, port);
+            enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+            return dev;
+        }
+    }
+
+    /* 3. Standard ONVIF HTTP */
+    if (http_raw_request(ip, port, "POST", "/onvif/device_service", SOAP_DATE_TIME, SOAP_CTYPE, 850, &r)) {
+        bool is_onvif = r.body && (strstr(r.body, "GetSystemDateAndTimeResponse") ||
+                                   strstr(r.body, "onvif.org/ver10/device/wsdl"));
+        char onvif_srv[160];
+        ipc_strlcpy(onvif_srv, r.server, sizeof(onvif_srv));
+        http_resp_free(&r);
+        if (is_onvif) {
+            ipc_device_t *dev = ipc_device_new("onvif-http", ip, now_ms);
+            if (!dev) return NULL;
+            ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+            dev->http_port = port;
+            ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+            char xaddr[160];
+            if (port == 80) snprintf(xaddr, sizeof(xaddr), "http://%s/onvif/device_service", ip);
+            else snprintf(xaddr, sizeof(xaddr), "http://%s:%d/onvif/device_service", ip, port);
+            sv_add_unique(&dev->xaddrs, xaddr);
+
+            if (strcasestr(onvif_srv, "hikvision") || strcasestr(onvif_srv, "dnvrs-webs") ||
+                strcasestr(onvif_srv, "app-webs")) {
+                ipc_strlcpy(dev->manufacturer, "Hikvision", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                probe_hikvision_http_details(dev, ip, port);
+            } else if (strcasestr(onvif_srv, "dahua")) {
+                ipc_strlcpy(dev->manufacturer, "Dahua", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+            } else if (strcasestr(onvif_srv, "uniview") || strcasestr(onvif_srv, "gsoap")) {
+                http_resp_t rr;
+                if (http_raw_request(ip, port, "GET", "/", NULL, NULL, 600, &rr)) {
+                    if (rr.body && (strcasestr(rr.body, "uniview") || strcasestr(rr.body, "/lapi/") ||
+                                    strcasestr(rr.body, "program/login"))) {
+                        ipc_strlcpy(dev->manufacturer, "Uniview", sizeof(dev->manufacturer));
+                        ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                        probe_uniview_lapi_details(dev, ip, port);
+                    }
+                    http_resp_free(&rr);
+                }
+            }
+            enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+            return dev;
+        }
+    }
+
+    /* 4. Dahua HTTP header or root page fingerprints */
+    if (strcasestr(saved_srv, "dahua") || strcasestr(saved_auth, "dh_web")) {
+        ipc_device_t *dev = ipc_device_new("dahua-http", ip, now_ms);
+        if (!dev) return NULL;
+        ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+        ipc_strlcpy(dev->manufacturer, "Dahua", sizeof(dev->manufacturer));
+        ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+        dev->http_port = port;
+        ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+        enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+        return dev;
+    }
+
+    if (http_raw_request(ip, port, "GET", "/", NULL, NULL, 850, &r)) {
+        ipc_device_t *dev = NULL;
+        if (r.body && (strcasestr(r.body, "/doc/page/login.asp") || strcasestr(r.body, "hikvision") ||
+                       strcasestr(r.server, "dnvrs-webs"))) {
+            dev = ipc_device_new("hikvision-isapi", ip, now_ms);
+            if (dev) {
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->manufacturer, "Hikvision", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                dev->http_port = port;
+                ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+                probe_hikvision_http_details(dev, ip, port);
+                enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+            }
+        } else if (r.body && (strcasestr(r.body, "uniview") || strcasestr(r.body, "/lapi/"))) {
+            dev = ipc_device_new("uniview-lapi", ip, now_ms);
+            if (dev) {
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->manufacturer, "Uniview", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                dev->http_port = port;
+                ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+                probe_uniview_lapi_details(dev, ip, port);
+                enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+            }
+        } else if (r.body && (strcasestr(r.body, "rpc2_login") || strcasestr(r.body, "webcaps/webcapsconfig"))) {
+            dev = ipc_device_new("dahua-http", ip, now_ms);
+            if (dev) {
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->manufacturer, "Dahua", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                dev->http_port = port;
+                ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+                enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
+            }
+        }
+        http_resp_free(&r);
+        return dev;
+    }
+
+    return NULL;
+}
+
+typedef struct {
+    const strvec_t  *candidates;
+    size_t           next_idx;
+    pthread_mutex_t  lock;
+    ipc_device_t   **out_list;
+    size_t           max_out;
+    size_t           out_count;
+    uint64_t         now_ms;
+    oui_db_t         oui_db;
+} http_pool_ctx_t;
+
+static void *http_probe_worker(void *arg)
+{
+    http_pool_ctx_t *ctx = (http_pool_ctx_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&ctx->lock);
+        if (ctx->next_idx >= ctx->candidates->count) {
+            pthread_mutex_unlock(&ctx->lock);
+            break;
+        }
+        const char *ip = ctx->candidates->items[ctx->next_idx++];
+        pthread_mutex_unlock(&ctx->lock);
+
+        ipc_device_t *dev = probe_single_http_endpoint(ip, 80, ctx->now_ms, &ctx->oui_db);
+        if (dev) {
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->out_count < ctx->max_out) ctx->out_list[ctx->out_count++] = dev;
+            else ipc_device_free(dev);
+            pthread_mutex_unlock(&ctx->lock);
+        }
+    }
+    return NULL;
+}
+
+size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
+                                 const strvec_t *skip_ips, ipc_device_t **out_list,
+                                 size_t max_out, int max_workers)
+{
+    if (!target_ips || target_ips->count == 0 || !out_list || max_out == 0) return 0;
+
+    strvec_t cands;
+    sv_init(&cands);
+    for (size_t i = 0; i < target_ips->count; i++) {
+        const char *ip = target_ips->items[i];
+        if (local_ip && !strcmp(ip, local_ip)) continue;
+        if (skip_ips && sv_contains(skip_ips, ip)) continue;
+        sv_add_unique(&cands, ip);
+    }
+    if (cands.count == 0) { sv_free(&cands); return 0; }
+
+    int nworkers = max_workers > 0 ? max_workers : 32;
+    if ((size_t)nworkers > cands.count) nworkers = (int)cands.count;
+    if (nworkers < 1) nworkers = 1;
+    if (nworkers > 48) nworkers = 48;
+
+    http_pool_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.candidates = &cands;
+    ctx.out_list = out_list;
+    ctx.max_out = max_out;
+    ctx.now_ms = ipc_now_ms();
+    pthread_mutex_init(&ctx.lock, NULL);
+    oui_db_init(&ctx.oui_db, NULL);
+
+    pthread_t tids[48];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+
+    int launched = 0;
+    for (int i = 0; i < nworkers; i++) {
+        if (pthread_create(&tids[launched], &attr, http_probe_worker, &ctx) == 0) launched++;
+    }
+    pthread_attr_destroy(&attr);
+
+    for (int i = 0; i < launched; i++) pthread_join(tids[i], NULL);
+
+    oui_db_free(&ctx.oui_db);
+    pthread_mutex_destroy(&ctx.lock);
+    sv_free(&cands);
+    return ctx.out_count;
+}

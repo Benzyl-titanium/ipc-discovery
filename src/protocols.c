@@ -1,0 +1,893 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "ipc.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ETH_P_IP_VAL     0x0800
+#define ETH_P_ARP_VAL    0x0806
+#define ETH_P_8021Q_VAL  0x8100
+#define ETH_P_8021AD_VAL 0x88A8
+
+static uint16_t rd_be16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+static uint16_t rd_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[1] << 8 | p[0]);
+}
+
+static uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void packed_ipv4(const uint8_t p[4], char out[46])
+{
+    struct in_addr a;
+    memcpy(&a, p, 4);
+    if (!inet_ntop(AF_INET, &a, out, 46) || !strcmp(out, "0.0.0.0")) out[0] = '\0';
+}
+
+/* ---------------- Device Lifecycle ---------------- */
+
+void ipc_device_init(ipc_device_t *dev, const char *proto, const char *source_ip, uint64_t now_ms)
+{
+    memset(dev, 0, sizeof(*dev));
+    sv_init(&dev->protocols);
+    sv_init(&dev->xaddrs);
+    sv_init(&dev->rtsp_urls);
+    sv_init(&dev->device_types);
+    sv_init(&dev->scopes);
+    sv_init(&dev->source_ips);
+    dev->http_port = 0;
+    dev->rtsp_port = 0;
+    dev->command_port = 0;
+    dev->activated = -1;
+    dev->dhcp = -1;
+    dev->video_sources = -1;
+    dev->metadata_version = -1;
+    dev->first_seen_ms = now_ms;
+    dev->last_seen_ms = now_ms;
+    dev->responses = 1;
+    if (proto && *proto) sv_add_unique(&dev->protocols, proto);
+    if (source_ip && *source_ip) sv_add_unique(&dev->source_ips, source_ip);
+}
+
+ipc_device_t *ipc_device_new(const char *proto, const char *source_ip, uint64_t now_ms)
+{
+    ipc_device_t *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    ipc_device_init(d, proto, source_ip, now_ms);
+    return d;
+}
+
+void ipc_device_free(ipc_device_t *dev)
+{
+    if (!dev) return;
+    sv_free(&dev->protocols);
+    sv_free(&dev->xaddrs);
+    sv_free(&dev->rtsp_urls);
+    sv_free(&dev->device_types);
+    sv_free(&dev->scopes);
+    sv_free(&dev->source_ips);
+    free(dev);
+}
+
+/* ---------------- Lightweight Safe XML Scanner (Zero External Libs) ---------------- */
+
+static void xml_unescape(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '&') {
+            if (!strncmp(r, "&amp;", 5))       { *w++ = '&';  r += 5; continue; }
+            if (!strncmp(r, "&lt;", 4))        { *w++ = '<';  r += 4; continue; }
+            if (!strncmp(r, "&gt;", 4))        { *w++ = '>';  r += 4; continue; }
+            if (!strncmp(r, "&quot;", 6))      { *w++ = '"';  r += 6; continue; }
+            if (!strncmp(r, "&apos;", 6))      { *w++ = '\''; r += 6; continue; }
+            if (r[1] == '#') {
+                char *semi = strchr(r + 2, ';');
+                if (semi && semi - (r + 2) <= 8) {
+                    unsigned long cp = (r[2] == 'x' || r[2] == 'X')
+                        ? strtoul(r + 3, NULL, 16)
+                        : strtoul(r + 2, NULL, 10);
+                    if (cp > 0 && cp < 0x80) {
+                        *w++ = (char)cp;
+                        r = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
+static bool tag_local_eq(const char *tag, size_t tag_len, const char *want)
+{
+    const char *local = tag;
+    for (size_t i = 0; i < tag_len; i++) {
+        if (tag[i] == ':') local = tag + i + 1;
+    }
+    size_t local_len = (size_t)((tag + tag_len) - local);
+    return local_len == strlen(want) && memcmp(local, want, local_len) == 0;
+}
+
+/* Iterate occurrences of <...:local_tag ...>...</...:local_tag> cleanly */
+typedef void (*xml_elem_cb)(const char *inner, size_t inner_len, void *ctx);
+
+static void xml_scan_elements(const char *xml, size_t len, const char *local_tag,
+                              bool first_only, xml_elem_cb cb, void *ctx)
+{
+    if (!xml || len == 0 || !local_tag) return;
+    size_t i = 0;
+    while (i < len) {
+        const char *lt = memchr(xml + i, '<', len - i);
+        if (!lt) break;
+        i = (size_t)(lt - xml) + 1;
+        if (i >= len) break;
+
+        /* Skip comments, PI, CDATA, closing tags */
+        if (xml[i] == '!') {
+            if (i + 2 < len && xml[i + 1] == '-' && xml[i + 2] == '-') {
+                const char *end = memmem(xml + i + 3, len - (i + 3), "-->", 3);
+                if (!end) break;
+                i = (size_t)(end - xml) + 3;
+            } else if (i + 7 < len && !memcmp(xml + i + 1, "[CDATA[", 7)) {
+                const char *end = memmem(xml + i + 8, len - (i + 8), "]]>", 3);
+                if (!end) break;
+                i = (size_t)(end - xml) + 3;
+            } else {
+                const char *gt = memchr(xml + i, '>', len - i);
+                if (!gt) break;
+                i = (size_t)(gt - xml) + 1;
+            }
+            continue;
+        }
+        if (xml[i] == '?' || xml[i] == '/') {
+            const char *gt = memchr(xml + i, '>', len - i);
+            if (!gt) break;
+            i = (size_t)(gt - xml) + 1;
+            continue;
+        }
+
+        /* Read opening tag name */
+        size_t name_start = i;
+        while (i < len && !isspace((unsigned char)xml[i]) && xml[i] != '>' && xml[i] != '/') i++;
+        size_t name_len = i - name_start;
+
+        /* Find end of opening tag, respecting quotes */
+        bool self_closing = false;
+        char quote = 0;
+        while (i < len) {
+            char c = xml[i++];
+            if (quote) {
+                if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                if (i >= 2 && xml[i - 2] == '/') self_closing = true;
+                break;
+            }
+        }
+        if (self_closing || !tag_local_eq(xml + name_start, name_len, local_tag)) {
+            continue;
+        }
+
+        /* Find matching closing tag accounting for nested tags of the same local name */
+        size_t content_start = i;
+        int depth = 1;
+        size_t content_end = i;
+        size_t scan = i;
+        while (scan < len && depth > 0) {
+            const char *nlt = memchr(xml + scan, '<', len - scan);
+            if (!nlt) { scan = len; break; }
+            size_t pos = (size_t)(nlt - xml);
+            size_t p = pos + 1;
+            if (p >= len) break;
+            if (xml[p] == '!') {
+                if (p + 2 < len && xml[p + 1] == '-' && xml[p + 2] == '-') {
+                    const char *e = memmem(xml + p + 3, len - (p + 3), "-->", 3);
+                    if (!e) { scan = len; break; }
+                    scan = (size_t)(e - xml) + 3;
+                } else if (p + 7 < len && !memcmp(xml + p + 1, "[CDATA[", 7)) {
+                    const char *e = memmem(xml + p + 8, len - (p + 8), "]]>", 3);
+                    if (!e) { scan = len; break; }
+                    scan = (size_t)(e - xml) + 3;
+                } else {
+                    const char *gt = memchr(xml + p, '>', len - p);
+                    scan = gt ? (size_t)(gt - xml) + 1 : len;
+                }
+                continue;
+            }
+            if (xml[p] == '?') {
+                const char *gt = memchr(xml + p, '>', len - p);
+                scan = gt ? (size_t)(gt - xml) + 1 : len;
+                continue;
+            }
+            bool is_close = (xml[p] == '/');
+            if (is_close) p++;
+            size_t ns = p;
+            while (p < len && !isspace((unsigned char)xml[p]) && xml[p] != '>' && xml[p] != '/') p++;
+            size_t nl = p - ns;
+            bool sc = false;
+            char q = 0;
+            while (p < len) {
+                char c = xml[p++];
+                if (q) { if (c == q) q = 0; }
+                else if (c == '"' || c == '\'') q = c;
+                else if (c == '>') { if (p >= 2 && xml[p - 2] == '/') sc = true; break; }
+            }
+            if (tag_local_eq(xml + ns, nl, local_tag)) {
+                if (is_close) {
+                    depth--;
+                    if (depth == 0) content_end = pos;
+                } else if (!sc) {
+                    depth++;
+                }
+            }
+            scan = p;
+        }
+        if (depth == 0) {
+            cb(xml + content_start, content_end - content_start, ctx);
+            i = scan;
+            if (first_only) return;
+        }
+    }
+}
+
+static void xml_strip_tags_to_buf(const char *inner, size_t inner_len, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    size_t w = 0;
+    bool in_tag = false;
+    for (size_t i = 0; i < inner_len && w + 1 < out_sz; i++) {
+        char c = inner[i];
+        if (c == '<') {
+            if (i + 8 < inner_len && !memcmp(inner + i, "<![CDATA[", 9)) {
+                i += 9;
+                while (i < inner_len && w + 1 < out_sz) {
+                    if (i + 2 < inner_len && !memcmp(inner + i, "]]>", 3)) {
+                        i += 2;
+                        break;
+                    }
+                    out[w++] = inner[i++];
+                }
+                continue;
+            }
+            in_tag = true;
+            continue;
+        }
+        if (c == '>') { in_tag = false; continue; }
+        if (!in_tag) out[w++] = c;
+    }
+    out[w] = '\0';
+    xml_unescape(out);
+    ipc_trim(out);
+}
+
+struct xml_first_ctx { char *out; size_t sz; bool found; };
+static void xml_first_cb(const char *inner, size_t inner_len, void *vctx)
+{
+    struct xml_first_ctx *c = (struct xml_first_ctx *)vctx;
+    if (c->found) return;
+    xml_strip_tags_to_buf(inner, inner_len, c->out, c->sz);
+    if (c->out[0]) c->found = true;
+}
+
+bool ipc_xml_find_first(const char *xml, size_t xml_len, const char *local_tag,
+                        char *out, size_t out_sz)
+{
+    if (out && out_sz > 0) out[0] = '\0';
+    struct xml_first_ctx ctx = { .out = out, .sz = out_sz, .found = false };
+    xml_scan_elements(xml, xml_len, local_tag, true, xml_first_cb, &ctx);
+    return ctx.found;
+}
+
+static void xml_all_cb(const char *inner, size_t inner_len, void *vctx)
+{
+    strvec_t *out = (strvec_t *)vctx;
+    char *tmp = malloc(inner_len + 1);
+    if (!tmp) return;
+    xml_strip_tags_to_buf(inner, inner_len, tmp, inner_len + 1);
+    if (tmp[0]) sv_add_unique(out, tmp);
+    free(tmp);
+}
+
+void ipc_xml_find_all(const char *xml, size_t xml_len, const char *local_tag, strvec_t *out)
+{
+    xml_scan_elements(xml, xml_len, local_tag, false, xml_all_cb, out);
+}
+
+static bool xml_root_tag_is(const char *xml, size_t len, const char *local_tag)
+{
+    size_t i = 0;
+    while (i < len) {
+        const char *lt = memchr(xml + i, '<', len - i);
+        if (!lt) return false;
+        i = (size_t)(lt - xml) + 1;
+        if (i >= len) return false;
+        if (xml[i] == '?' || xml[i] == '!') {
+            const char *gt = memchr(xml + i, '>', len - i);
+            if (!gt) return false;
+            i = (size_t)(gt - xml) + 1;
+            continue;
+        }
+        size_t ns = i;
+        while (i < len && !isspace((unsigned char)xml[i]) && xml[i] != '>' && xml[i] != '/') i++;
+        return tag_local_eq(xml + ns, i - ns, local_tag);
+    }
+    return false;
+}
+
+/* ---------------- ONVIF Scopes Parser ---------------- */
+
+void ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_device_t *dev)
+{
+    if (!scope_text || !*scope_text) return;
+    static const char *const prefixes[] = {
+        "onvif://www.onvif.org/",
+        "http://www.onvif.org/",
+        "https://www.onvif.org/",
+        NULL
+    };
+    char *copy = strdup(scope_text);
+    if (!copy) return;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        if (raw_out) sv_add_unique(raw_out, tok);
+        if (dev) ipc_extract_rtsp_urls(tok, &dev->rtsp_urls);
+        const char *rest = NULL;
+        for (int p = 0; prefixes[p]; p++) {
+            size_t pl = strlen(prefixes[p]);
+            if (!strncmp(tok, prefixes[p], pl)) { rest = tok + pl; break; }
+        }
+        if (!rest || !dev) continue;
+        char buf[512];
+        ipc_strlcpy(buf, rest, sizeof(buf));
+        char *slash = strchr(buf, '/');
+        char *key = buf;
+        char empty_val[1] = "";
+        char *val = empty_val;
+        if (slash) { *slash = '\0'; val = slash + 1; }
+        ipc_percent_decode(key);
+        if (val[0]) ipc_percent_decode(val);
+        for (char *q = key; *q; q++) *q = (char)tolower((unsigned char)*q);
+        if (!val[0]) continue;
+        if ((!strcmp(key, "manufacturer") || !strcmp(key, "vendor")) && !dev->manufacturer[0]) {
+            ipc_strlcpy(dev->manufacturer, val, sizeof(dev->manufacturer));
+            ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+        } else if ((!strcmp(key, "hardware") || !strcmp(key, "model")) && !dev->model[0]) {
+            ipc_strlcpy(dev->model, val, sizeof(dev->model));
+        } else if (!strcmp(key, "name") && !dev->name[0]) {
+            ipc_strlcpy(dev->name, val, sizeof(dev->name));
+        } else if ((!strcmp(key, "serial") || !strcmp(key, "serialnumber")) && !dev->serial[0]) {
+            ipc_strlcpy(dev->serial, val, sizeof(dev->serial));
+        } else if ((!strcmp(key, "version") || !strcmp(key, "firmware")) && !dev->firmware[0]) {
+            ipc_strlcpy(dev->firmware, val, sizeof(dev->firmware));
+        } else if ((!strcmp(key, "macaddr") || !strcmp(key, "mac")) && !dev->mac[0]) {
+            ipc_normalize_mac(val, dev->mac);
+        } else if ((!strcmp(key, "rtspport") || !strcmp(key, "rtsp_port")) && dev->rtsp_port <= 0) {
+            int rp = ipc_parse_int_str(val, 0);
+            if (rp > 0 && rp <= 65535) dev->rtsp_port = rp;
+        } else if (!strcmp(key, "videosourcenumber") && dev->video_sources < 0) {
+            int vs = ipc_parse_int_str(val, -1);
+            if (vs >= 0) dev->video_sources = vs;
+        }
+    }
+    free(copy);
+}
+
+/* ---------------- Dahua DVRIP Parser ---------------- */
+
+static bool find_mac_in_bytes(const uint8_t *buf, size_t len, size_t *pos_out, char mac_out[18])
+{
+    if (len < 17) return false;
+    for (size_t i = 0; i + 17 <= len; i++) {
+        bool ok = true;
+        for (int k = 0; k < 17; k++) {
+            if (k % 3 == 2) {
+                if (buf[i + k] != ':') { ok = false; break; }
+            } else {
+                if (!isxdigit(buf[i + k])) { ok = false; break; }
+            }
+        }
+        if (ok) {
+            char tmp[18];
+            memcpy(tmp, buf + i, 17);
+            tmp[17] = '\0';
+            if (ipc_normalize_mac(tmp, mac_out)) {
+                *pos_out = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static size_t parse_dahua_dvrip(const uint8_t *payload, size_t len, const char *source_ip,
+                                uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || len < 120 || payload[0] != 0xb3 || payload[1] != 0x00) return 0;
+    const uint8_t *fixed = payload + 32;
+    const uint8_t *trailer = payload + 120;
+    size_t tlen = len - 120;
+    while (tlen > 0 && trailer[tlen - 1] == 0) tlen--;
+
+    size_t mac_pos = 0;
+    char mac[18];
+    if (!find_mac_in_bytes(trailer, tlen, &mac_pos, mac)) return 0;
+
+    ipc_device_t *dev = ipc_device_new("dahua-dvrip", source_ip, now_ms);
+    if (!dev) return 0;
+
+    const uint8_t *rem = trailer + mac_pos + 17;
+    size_t rem_len = tlen - (mac_pos + 17);
+
+    /* Find "Name:" marker */
+    const uint8_t *name_pos = NULL;
+    for (size_t i = 0; i + 5 <= rem_len; i++) {
+        if (!memcmp(rem + i, "Name:", 5)) { name_pos = rem + i; break; }
+    }
+    if (name_pos && name_pos > rem) {
+        size_t mlen = (size_t)(name_pos - rem);
+        if (mlen >= sizeof(dev->model)) mlen = sizeof(dev->model) - 1;
+        memcpy(dev->model, rem, mlen);
+        dev->model[mlen] = '\0';
+        ipc_trim(dev->model);
+    }
+
+    const uint8_t *txt = name_pos ? name_pos : rem;
+    size_t txt_len = name_pos ? (size_t)((rem + rem_len) - name_pos) : rem_len;
+    char *tcopy = malloc(txt_len + 1);
+    if (tcopy) {
+        for (size_t i = 0; i < txt_len; i++) tcopy[i] = txt[i] ? (char)txt[i] : '\n';
+        tcopy[txt_len] = '\0';
+        char *save = NULL;
+        for (char *line = strtok_r(tcopy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+            char *col = strchr(line, ':');
+            if (!col) continue;
+            *col = '\0';
+            char *k = line, *v = col + 1;
+            ipc_trim(k);
+            ipc_trim(v);
+            if (!v[0]) continue;
+            ipc_extract_rtsp_urls(v, &dev->rtsp_urls);
+            if (!strcmp(k, "Name")) ipc_strlcpy(dev->name, v, sizeof(dev->name));
+            else if (!strcmp(k, "SerialNo")) ipc_strlcpy(dev->serial, v, sizeof(dev->serial));
+            else if (!strcmp(k, "Version")) ipc_strlcpy(dev->firmware, v, sizeof(dev->firmware));
+            else if (!strcmp(k, "DeviceID")) ipc_strlcpy(dev->endpoint, v, sizeof(dev->endpoint));
+            else if (!strcmp(k, "Device")) {
+                if (!dev->model[0]) ipc_strlcpy(dev->model, v, sizeof(dev->model));
+                sv_add_unique(&dev->device_types, v);
+            } else if (!strcmp(k, "RtspPort") || !strcmp(k, "RTSPPort")) {
+                int rp = ipc_parse_int_str(v, 0);
+                if (rp > 0 && rp <= 65535) dev->rtsp_port = rp;
+            } else if (!strcmp(k, "Port")) {
+                int cp = ipc_parse_int_str(v, 0);
+                if (cp > 0 && cp <= 65535) dev->command_port = cp;
+            }
+        }
+        free(tcopy);
+    }
+
+    if (!dev->firmware[0]) {
+        snprintf(dev->firmware, sizeof(dev->firmware), "%u.%u.%u.%u",
+                 rd_le16(fixed + 0), rd_le16(fixed + 2), rd_le16(fixed + 4), rd_le16(fixed + 6));
+    }
+    packed_ipv4(fixed + 24, dev->ip);
+    if (!dev->ip[0] && source_ip) ipc_strlcpy(dev->ip, source_ip, sizeof(dev->ip));
+    packed_ipv4(fixed + 28, dev->subnet_mask);
+    packed_ipv4(fixed + 32, dev->gateway);
+    ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+    ipc_strlcpy(dev->manufacturer, "Dahua", sizeof(dev->manufacturer));
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+    if (!dev->endpoint[0] && dev->serial[0]) ipc_strlcpy(dev->endpoint, dev->serial, sizeof(dev->endpoint));
+
+    int hport = rd_le16(fixed + 62);
+    if (hport > 0) dev->http_port = hport;
+    if (dev->command_port <= 0) {
+        int cport = rd_le16(fixed + 66);
+        if (cport > 0) dev->command_port = cport;
+    }
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+
+    out_list[0] = dev;
+    return 1;
+}
+
+/* ---------------- Dahua DHIP Parser ---------------- */
+
+static size_t parse_dahua_dhip(const uint8_t *payload, size_t len, const char *source_ip,
+                               uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || len < DHIP_HEADER_SIZE) return 0;
+    uint32_t hdr_sz = rd_le32(payload + 0);
+    if (hdr_sz != DHIP_HEADER_SIZE || memcmp(payload + 4, "DHIP", 4) != 0) return 0;
+    uint32_t pkg_len = rd_le32(payload + 16);
+    uint32_t msg_len = rd_le32(payload + 24);
+    uint32_t data_len = rd_le32(payload + 28);
+    if (msg_len == 0 || pkg_len != msg_len + data_len) return 0;
+    if (pkg_len > len - hdr_sz) return 0;
+
+    const char *jtext = (const char *)(payload + hdr_sz);
+    jval_t *root = json_parse(jtext, msg_len);
+    if (!root || root->type != J_OBJECT) { json_free(root); return 0; }
+
+    const char *method = jval_str(jval_get(root, "method"), "");
+    if (strcmp(method, "client.notifyDevInfo") != 0 && strcmp(method, "client.notifyDeviceInfo") != 0) {
+        json_free(root);
+        return 0;
+    }
+    const jval_t *params = jval_get(root, "params");
+    const jval_t *info = jval_get(params, "deviceInfo");
+    if (!info || info->type != J_OBJECT) { json_free(root); return 0; }
+
+    const jval_t *ipv4 = jval_get(info, "IPv4Address");
+    const char *ip_s = jval_str(jval_get(ipv4, "IPAddress"), "");
+    char resolved_ip[46];
+    if (ipc_is_ipv4(ip_s)) ipc_strlcpy(resolved_ip, ip_s, sizeof(resolved_ip));
+    else ipc_strlcpy(resolved_ip, source_ip ? source_ip : "", sizeof(resolved_ip));
+
+    char mac[18];
+    const char *mac_raw = jval_str(jval_get(root, "mac"), NULL);
+    if (!mac_raw || !*mac_raw) mac_raw = jval_str(jval_get(info, "MAC"), "");
+    ipc_normalize_mac(mac_raw, mac);
+
+    const char *serial = jval_str(jval_get(info, "SerialNo"), "");
+    if (!resolved_ip[0] && !mac[0] && !serial[0]) { json_free(root); return 0; }
+
+    ipc_device_t *dev = ipc_device_new("dahua-dhip", source_ip, now_ms);
+    if (!dev) { json_free(root); return 0; }
+
+    ipc_strlcpy(dev->ip, resolved_ip, sizeof(dev->ip));
+    ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+    const char *mfg = jval_str(jval_get(info, "Manufacturer"), NULL);
+    if (!mfg || !*mfg) mfg = jval_str(jval_get(info, "Vendor"), NULL);
+    ipc_strlcpy(dev->manufacturer, (mfg && *mfg) ? mfg : "Dahua", sizeof(dev->manufacturer));
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+
+    const char *dtype = jval_str(jval_get(info, "DeviceType"), NULL);
+    if (!dtype || !*dtype) dtype = jval_str(jval_get(info, "DeviceClass"), "");
+    ipc_strlcpy(dev->model, dtype, sizeof(dev->model));
+    ipc_strlcpy(dev->name, jval_str(jval_get(info, "MachineName"), ""), sizeof(dev->name));
+    ipc_strlcpy(dev->serial, serial, sizeof(dev->serial));
+    ipc_strlcpy(dev->firmware, jval_str(jval_get(info, "Version"), ""), sizeof(dev->firmware));
+    const char *devid = jval_str(jval_get(info, "DeviceID"), "");
+    ipc_strlcpy(dev->endpoint, devid[0] ? devid : serial, sizeof(dev->endpoint));
+
+    bool ok = false;
+    int hp = jval_as_int(jval_get(info, "HttpPort"), 0, &ok);
+    if (ok && hp > 0) dev->http_port = hp;
+    int rp = jval_as_int(jval_get(info, "RtspPort"), 0, &ok);
+    if (!ok || rp <= 0) rp = jval_as_int(jval_get(info, "RTSPPort"), 0, &ok);
+    if (ok && rp > 0) dev->rtsp_port = rp;
+    int cp = jval_as_int(jval_get(info, "Port"), 0, &ok);
+    if (ok && cp > 0) dev->command_port = cp;
+    int vs = jval_as_int(jval_get(info, "VideoInputChannels"), -1, &ok);
+    if (ok && vs >= 0) dev->video_sources = vs;
+
+    bool dhcp_pres = false;
+    bool dhcp_v = jval_as_bool(jval_get(ipv4, "DhcpEnable"), false, &dhcp_pres);
+    if (dhcp_pres) dev->dhcp = dhcp_v ? 1 : 0;
+    ipc_strlcpy(dev->subnet_mask, jval_str(jval_get(ipv4, "SubnetMask"), ""), sizeof(dev->subnet_mask));
+    ipc_strlcpy(dev->gateway, jval_str(jval_get(ipv4, "DefaultGateway"), ""), sizeof(dev->gateway));
+    const char *dcls = jval_str(jval_get(info, "DeviceClass"), "");
+    if (dcls[0]) sv_add_unique(&dev->device_types, dcls);
+
+    char *raw_copy = strndup(jtext, msg_len);
+    if (raw_copy) { ipc_extract_rtsp_urls(raw_copy, &dev->rtsp_urls); free(raw_copy); }
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+
+    json_free(root);
+    out_list[0] = dev;
+    return 1;
+}
+
+/* ---------------- Hikvision SADP XML Parser ---------------- */
+
+static size_t parse_sadp_xml(const char *xml, size_t len, const char *source_ip,
+                             uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || !xml_root_tag_is(xml, len, "ProbeMatch")) return 0;
+    char sn[129], ipv4[46];
+    bool has_sn = ipc_xml_find_first(xml, len, "DeviceSN", sn, sizeof(sn));
+    bool has_ip = ipc_xml_find_first(xml, len, "IPv4Address", ipv4, sizeof(ipv4));
+    if (!has_sn && !has_ip) return 0;
+
+    ipc_device_t *dev = ipc_device_new("hikvision-sadp", source_ip, now_ms);
+    if (!dev) return 0;
+
+    ipc_strlcpy(dev->ip, has_ip ? ipv4 : (source_ip ? source_ip : ""), sizeof(dev->ip));
+    if (has_sn) ipc_strlcpy(dev->serial, sn, sizeof(dev->serial));
+
+    char buf[256];
+    if (ipc_xml_find_first(xml, len, "MAC", buf, sizeof(buf))) ipc_normalize_mac(buf, dev->mac);
+    if (ipc_xml_find_first(xml, len, "DeviceType", buf, sizeof(buf))) ipc_strlcpy(dev->model, buf, sizeof(dev->model));
+    if (ipc_xml_find_first(xml, len, "DeviceDescription", buf, sizeof(buf))) {
+        ipc_strlcpy(dev->name, buf, sizeof(dev->name));
+        if (!dev->model[0]) ipc_strlcpy(dev->model, buf, sizeof(dev->model));
+    }
+    if (ipc_xml_find_first(xml, len, "SoftwareVersion", buf, sizeof(buf))) ipc_strlcpy(dev->firmware, buf, sizeof(dev->firmware));
+    if (ipc_xml_find_first(xml, len, "Uuid", buf, sizeof(buf))) ipc_strlcpy(dev->endpoint, buf, sizeof(dev->endpoint));
+    if (ipc_xml_find_first(xml, len, "HttpPort", buf, sizeof(buf))) dev->http_port = ipc_parse_int_str(buf, 0);
+    if (ipc_xml_find_first(xml, len, "RtspPort", buf, sizeof(buf)) ||
+        ipc_xml_find_first(xml, len, "RTSPPort", buf, sizeof(buf))) {
+        dev->rtsp_port = ipc_parse_int_str(buf, 0);
+    }
+    if (ipc_xml_find_first(xml, len, "CommandPort", buf, sizeof(buf))) dev->command_port = ipc_parse_int_str(buf, 0);
+    if (ipc_xml_find_first(xml, len, "Activated", buf, sizeof(buf))) dev->activated = ipc_parse_bool_str(buf);
+    if (ipc_xml_find_first(xml, len, "DHCP", buf, sizeof(buf))) dev->dhcp = ipc_parse_bool_str(buf);
+    if (ipc_xml_find_first(xml, len, "IPv4SubnetMask", buf, sizeof(buf))) ipc_strlcpy(dev->subnet_mask, buf, sizeof(dev->subnet_mask));
+    if (ipc_xml_find_first(xml, len, "IPv4Gateway", buf, sizeof(buf))) ipc_strlcpy(dev->gateway, buf, sizeof(dev->gateway));
+
+    char *raw = strndup(xml, len);
+    if (raw) { ipc_extract_rtsp_urls(raw, &dev->rtsp_urls); free(raw); }
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+
+    out_list[0] = dev;
+    return 1;
+}
+
+/* ---------------- ONVIF / Uniview WS-Discovery Parser ---------------- */
+
+struct onvif_parse_ctx {
+    const char    *protocol;
+    const char    *source_ip;
+    const char    *header_msg_id;
+    uint64_t       now_ms;
+    ipc_device_t **out_list;
+    size_t         max_out;
+    size_t         count;
+};
+
+static void onvif_match_cb(const char *inner, size_t inner_len, void *vctx)
+{
+    struct onvif_parse_ctx *c = (struct onvif_parse_ctx *)vctx;
+    if (c->count >= c->max_out) return;
+
+    ipc_device_t *dev = ipc_device_new(c->protocol, c->source_ip, c->now_ms);
+    if (!dev) return;
+
+    /* XAddrs */
+    strvec_t xblocks;
+    sv_init(&xblocks);
+    ipc_xml_find_all(inner, inner_len, "XAddrs", &xblocks);
+    for (size_t i = 0; i < xblocks.count; i++) {
+        char *cp = strdup(xblocks.items[i]);
+        if (!cp) continue;
+        char *save = NULL;
+        for (char *tok = strtok_r(cp, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+            sv_add_unique(&dev->xaddrs, tok);
+            ipc_extract_rtsp_urls(tok, &dev->rtsp_urls);
+        }
+        free(cp);
+    }
+    sv_free(&xblocks);
+
+    /* Types */
+    strvec_t tblocks;
+    sv_init(&tblocks);
+    ipc_xml_find_all(inner, inner_len, "Types", &tblocks);
+    for (size_t i = 0; i < tblocks.count; i++) {
+        char *cp = strdup(tblocks.items[i]);
+        if (!cp) continue;
+        char *save = NULL;
+        for (char *tok = strtok_r(cp, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+            sv_add_unique(&dev->device_types, tok);
+        }
+        free(cp);
+    }
+    sv_free(&tblocks);
+
+    /* Scopes */
+    strvec_t sblocks;
+    sv_init(&sblocks);
+    ipc_xml_find_all(inner, inner_len, "Scopes", &sblocks);
+    for (size_t i = 0; i < sblocks.count; i++) {
+        ipc_parse_onvif_scopes(sblocks.items[i], &dev->scopes, dev);
+    }
+    sv_free(&sblocks);
+
+    char buf[257];
+    if (ipc_xml_find_first(inner, inner_len, "Address", buf, sizeof(buf))) {
+        ipc_strlcpy(dev->endpoint, buf, sizeof(dev->endpoint));
+    } else if (c->header_msg_id && c->header_msg_id[0]) {
+        ipc_strlcpy(dev->endpoint, c->header_msg_id, sizeof(dev->endpoint));
+    }
+    if (ipc_xml_find_first(inner, inner_len, "MetadataVersion", buf, sizeof(buf))) {
+        dev->metadata_version = ipc_parse_int_str(buf, -1);
+    }
+
+    /* Extract RTSP URLs from full match text */
+    char *raw = strndup(inner, inner_len);
+    if (raw) { ipc_extract_rtsp_urls(raw, &dev->rtsp_urls); free(raw); }
+
+    for (size_t i = 0; i < dev->rtsp_urls.count && dev->rtsp_port <= 0; i++) {
+        char rh[128];
+        int rp = 0;
+        if (ipc_extract_url_host(dev->rtsp_urls.items[i], rh, sizeof(rh), &rp) && rp > 0) {
+            dev->rtsp_port = rp;
+        }
+    }
+
+    /* Resolve IP, HTTP port, web_url from XAddrs */
+    char host[128] = "";
+    int url_port = 0;
+    const char *url_scheme = "http";
+    for (size_t i = 0; i < dev->xaddrs.count; i++) {
+        const char *u = dev->xaddrs.items[i];
+        if (!strncasecmp(u, "rtsp://", 7) || !strncasecmp(u, "rtsps://", 8)) continue;
+        char ch[128];
+        int cp = 0;
+        if (ipc_extract_url_host(u, ch, sizeof(ch), &cp) && ch[0]) {
+            ipc_strlcpy(host, ch, sizeof(host));
+            url_port = cp;
+            url_scheme = (!strncasecmp(u, "https://", 8)) ? "https" : "http";
+            if (ipc_is_ipv4(ch)) break;
+        }
+    }
+    if (!host[0] && dev->rtsp_urls.count > 0) {
+        int rp = 0;
+        ipc_extract_url_host(dev->rtsp_urls.items[0], host, sizeof(host), &rp);
+    }
+    if (ipc_is_ipv4(host)) ipc_strlcpy(dev->ip, host, sizeof(dev->ip));
+    else if (c->source_ip) ipc_strlcpy(dev->ip, c->source_ip, sizeof(dev->ip));
+    if (url_port > 0) dev->http_port = url_port;
+    const char *w_host = dev->ip[0] ? dev->ip : host;
+    if (w_host[0]) ipc_build_web_url(w_host, url_port, url_scheme, dev->web_url, sizeof(dev->web_url));
+
+    c->out_list[c->count++] = dev;
+}
+
+static size_t parse_onvif_xml(const char *xml, size_t len, const char *source_ip,
+                              uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    char action[257] = "", msg_id[257] = "";
+    ipc_xml_find_first(xml, len, "Action", action, sizeof(action));
+    ipc_xml_find_first(xml, len, "MessageID", msg_id, sizeof(msg_id));
+
+    bool is_uniview = (strstr(action, "UniviewProbeMatches") != NULL) ||
+                      (memmem(xml, len, "UniviewProbeMatches", 19) != NULL);
+
+    struct onvif_parse_ctx ctx = {
+        .protocol = is_uniview ? "uniview-wsdiscovery" : "onvif-wsdiscovery",
+        .source_ip = source_ip,
+        .header_msg_id = msg_id,
+        .now_ms = now_ms,
+        .out_list = out_list,
+        .max_out = max_out,
+        .count = 0,
+    };
+    xml_scan_elements(xml, len, "ProbeMatch", false, onvif_match_cb, &ctx);
+    return ctx.count;
+}
+
+/* ---------------- UDP Entry Point ---------------- */
+
+size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
+                             uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (!payload || len == 0 || len > 65535 || !out_list || max_out == 0) return 0;
+
+    size_t n = parse_dahua_dvrip(payload, len, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    n = parse_dahua_dhip(payload, len, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    /* Skip leading whitespace; ignore non-XML payloads quickly */
+    size_t skip = 0;
+    while (skip < len && isspace(payload[skip])) skip++;
+    if (skip >= len || payload[skip] != '<') return 0;
+
+    const char *xml = (const char *)(payload + skip);
+    size_t xlen = len - skip;
+
+    n = parse_sadp_xml(xml, xlen, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    return parse_onvif_xml(xml, xlen, source_ip, now_ms, out_list, max_out);
+}
+
+/* ---------------- Layer-2 Raw Ethernet Frame Parser (ARP & DHCP Discover) ---------------- */
+
+ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t now_ms,
+                                     const char **proto_out)
+{
+    if (proto_out) *proto_out = NULL;
+    if (!frame || len < 14) return NULL;
+    uint16_t ethertype = rd_be16(frame + 12);
+    size_t off = 14;
+    int vlan_tags = 0;
+    while ((ethertype == ETH_P_8021Q_VAL || ethertype == ETH_P_8021AD_VAL) && vlan_tags < 2) {
+        if (len < off + 4) return NULL;
+        ethertype = rd_be16(frame + off + 2);
+        off += 4;
+        vlan_tags++;
+    }
+
+    if (ethertype == ETH_P_ARP_VAL) {
+        if (len < off + 28) return NULL;
+        const uint8_t *arp = frame + off;
+        uint16_t htype = rd_be16(arp + 0);
+        uint16_t ptype = rd_be16(arp + 2);
+        uint8_t hlen = arp[4], plen = arp[5];
+        uint16_t op = rd_be16(arp + 6);
+        if (htype != 1 || ptype != ETH_P_IP_VAL || hlen != 6 || plen != 4 || (op != 1 && op != 2))
+            return NULL;
+        char mac[18], ip[46];
+        ipc_format_mac_bytes(arp + 8, mac);
+        packed_ipv4(arp + 14, ip);
+        if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) return NULL;
+        if (!ip[0] || !strncmp(ip, "224.", 4) || !strncmp(ip, "239.", 4)) return NULL;
+        ipc_device_t *dev = ipc_device_new("arp", ip, now_ms);
+        if (!dev) return NULL;
+        ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+        ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+        if (proto_out) *proto_out = "arp";
+        return dev;
+    }
+
+    if (ethertype == ETH_P_IP_VAL) {
+        const uint8_t *ip = frame + off;
+        size_t iplen = len - off;
+        if (iplen < 20 || (ip[0] >> 4) != 4) return NULL;
+        size_t ihl = (size_t)(ip[0] & 0x0F) * 4;
+        if (ihl < 20 || iplen < ihl + 8 || ip[9] != IPPROTO_UDP) return NULL;
+        if (rd_be16(ip + 6) & 0x3FFF) return NULL; /* fragmented */
+        size_t total_len = rd_be16(ip + 2);
+        if (total_len < ihl + 8 || iplen < total_len) return NULL;
+        uint16_t sport = rd_be16(ip + ihl + 0);
+        uint16_t dport = rd_be16(ip + ihl + 2);
+        uint16_t ulen = rd_be16(ip + ihl + 4);
+        if (sport != 68 || dport != 67 || ulen < 8 + 240) return NULL;
+        size_t bootp_end = total_len < (ihl + ulen) ? total_len : (ihl + ulen);
+        const uint8_t *bootp = ip + ihl + 8;
+        size_t blen = bootp_end - (ihl + 8);
+        if (blen < 240 || bootp[0] != 1 || bootp[1] != 1 || bootp[2] != 6) return NULL;
+        if (memcmp(bootp + 236, "\x63\x82\x53\x63", 4) != 0) return NULL;
+
+        /* Parse DHCP options */
+        int msg_type = -1;
+        char req_ip[46] = "";
+        size_t p = 240;
+        while (p < blen) {
+            uint8_t code = bootp[p++];
+            if (code == 0) continue;
+            if (code == 255) break;
+            if (p >= blen) break;
+            uint8_t olen = bootp[p++];
+            if (p + olen > blen) break;
+            if (code == 53 && olen == 1) msg_type = bootp[p];
+            else if (code == 50 && olen == 4) packed_ipv4(bootp + p, req_ip);
+            p += olen;
+        }
+        if (msg_type != 1) return NULL; /* DHCP Discover only */
+
+        char mac[18], cip[46];
+        ipc_format_mac_bytes(bootp + 28, mac);
+        if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) return NULL;
+        packed_ipv4(bootp + 12, cip);
+        if (!cip[0]) ipc_strlcpy(cip, req_ip, sizeof(cip));
+
+        ipc_device_t *dev = ipc_device_new("dhcp", cip, now_ms);
+        if (!dev) return NULL;
+        ipc_strlcpy(dev->ip, cip, sizeof(dev->ip));
+        ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+        dev->dhcp = 1;
+        if (proto_out) *proto_out = "dhcp";
+        return dev;
+    }
+
+    return NULL;
+}

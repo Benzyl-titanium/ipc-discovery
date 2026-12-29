@@ -1,0 +1,14 @@
+[Unit]
+Description=IP Camera Discovery Web Service (C Native)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/ipc-discovery-web
+ExecStart=/usr/local/bin/ipc-discovery-web --static-dir /usr/local/share/ipc-discovery/static
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
