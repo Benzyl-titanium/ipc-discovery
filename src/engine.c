@@ -244,13 +244,17 @@ static bool apply_config_updates(const ipc_config_t *base, const jval_t *updates
         bool b = jval_as_bool(v, true, &pres);
         if (pres) out->no_xiongmai = !b;
     }
+    if ((v = jval_get(updates, "enable_tiandy")) != NULL) {
+        bool b = jval_as_bool(v, true, &pres);
+        if (pres) out->no_tiandy = !b;
+    }
     if ((v = jval_get(updates, "directed_broadcast")) != NULL) {
         bool b = jval_as_bool(v, true, &pres);
         if (pres) out->no_directed_broadcast = !b;
     }
 
-    if (out->no_onvif && out->no_sadp && out->no_dahua && out->no_xiongmai) {
-        ipc_strlcpy(err, "不能同时禁用所有主动发现协议 (ONVIF / SADP / Dahua / Xiongmai)", err_sz);
+    if (out->no_onvif && out->no_sadp && out->no_dahua && out->no_xiongmai && out->no_tiandy) {
+        ipc_strlcpy(err, "不能同时禁用所有主动发现协议 (ONVIF / SADP / Dahua / Xiongmai / Tiandy)", err_sz);
         return false;
     }
     return true;

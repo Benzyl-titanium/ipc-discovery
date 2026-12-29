@@ -913,6 +913,12 @@ uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_
             sent += (uint64_t)ipc_sendto_nb(dhip_fd, probes->dhip, probes->dhip_len,
                                             ip, 37810, "L3 Dahua DHIP unicast", warnings);
         }
+        if (IPC_SOCK_VALID(socks->tiandy_fd) && probes->tiandy_len > 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                            ip, TIANDY_NVSS_PORT, "L3 Tiandy NVSS unicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                            ip, TIANDY_NVSS_PORT_ALT, "L3 Tiandy NVSS unicast", warnings);
+        }
     }
     return sent;
 }
@@ -2268,12 +2274,17 @@ ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t
 typedef struct {
     char          ip[46];
     char          mac[18];
+    int           http_port;
     bool          check_rtsp;
     bool          check_http;
+    bool          check_cam_serial;
     bool          check_dns;
     bool          rtsp_ok;
     char          rtsp_banner[193];
     char          dns_host[129];
+    char          extra_serial[129];
+    char          extra_firmware[193];
+    char          extra_model[129];
     ipc_device_t *http_dev;
 } enrich_item_t;
 
@@ -2285,6 +2296,59 @@ typedef struct {
     uint64_t       now_ms;
     oui_db_t       oui_db;
 } enrich_pool_t;
+
+static void probe_camera_serial_unauth(enrich_item_t *it)
+{
+    int port = (it->http_port > 0 && it->http_port <= 65535) ? it->http_port : 80;
+    http_resp_t r;
+
+    /* 1. Standard ONVIF GetDeviceInformation (fast single POST; exits quickly on HTTP 401) */
+    if (http_raw_request(it->ip, port, "POST", "/onvif/device_service", SOAP_DEVICE_INFO, SOAP_CTYPE, 600, &r)) {
+        if (r.status == 200 && r.body && strstr(r.body, "GetDeviceInformationResponse")) {
+            char buf[193];
+            if (ipc_xml_find_first(r.body, r.body_len, "SerialNumber", buf, sizeof(buf)) ||
+                ipc_xml_find_first(r.body, r.body_len, "HardwareId", buf, sizeof(buf))) {
+                ipc_strlcpy(it->extra_serial, buf, sizeof(it->extra_serial));
+            }
+            if (ipc_xml_find_first(r.body, r.body_len, "FirmwareVersion", buf, sizeof(buf))) {
+                ipc_strlcpy(it->extra_firmware, buf, sizeof(it->extra_firmware));
+            }
+            if (ipc_xml_find_first(r.body, r.body_len, "Model", buf, sizeof(buf))) {
+                ipc_strlcpy(it->extra_model, buf, sizeof(it->extra_model));
+            }
+        }
+        http_resp_free(&r);
+    }
+
+    /* 2. Uniview LAPI unauthenticated DeviceBasicInfo fallback */
+    if (!it->extra_serial[0] &&
+        http_raw_request(it->ip, port, "GET", "/LAPI/V1.0/System/DeviceBasicInfo", NULL, NULL, 550, &r)) {
+        if (r.status == 200 && r.body && strchr(r.body, '{')) {
+            jval_t *root = json_parse(r.body, r.body_len);
+            if (root && root->type == J_OBJECT) {
+                const jval_t *resp = jval_get(root, "Response");
+                const jval_t *data = jval_get(resp, "Data");
+                if (!data) data = jval_get(root, "Data");
+                if (data && data->type == J_OBJECT) {
+                    const char *v;
+                    if ((v = jval_str(jval_get(data, "SerialNumber"), NULL)) ||
+                        (v = jval_str(jval_get(data, "SerialNo"), NULL)))
+                        ipc_strlcpy(it->extra_serial, v, sizeof(it->extra_serial));
+                    if (!it->extra_firmware[0] &&
+                        ((v = jval_str(jval_get(data, "FirmwareVersion"), NULL)) ||
+                         (v = jval_str(jval_get(data, "SoftwareVersion"), NULL))))
+                        ipc_strlcpy(it->extra_firmware, v, sizeof(it->extra_firmware));
+                    if (!it->extra_model[0] &&
+                        ((v = jval_str(jval_get(data, "DeviceModel"), NULL)) ||
+                         (v = jval_str(jval_get(data, "Model"), NULL))))
+                        ipc_strlcpy(it->extra_model, v, sizeof(it->extra_model));
+                }
+            }
+            json_free(root);
+        }
+        http_resp_free(&r);
+    }
+}
 
 static void *enrich_worker_fn(void *arg)
 {
@@ -2303,6 +2367,9 @@ static void *enrich_worker_fn(void *arg)
         }
         if (it->check_http) {
             it->http_dev = probe_single_http_endpoint(it->ip, 80, pool->now_ms, &pool->oui_db);
+        }
+        if (it->check_cam_serial) {
+            probe_camera_serial_unauth(it);
         }
         if (it->check_dns && !(it->http_dev && it->http_dev->name[0])) {
             ipc_resolve_lan_hostname(it->ip, it->mac, it->dns_host, sizeof(it->dns_host));
@@ -2332,18 +2399,21 @@ void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strv
 
         bool want_rtsp = is_cam && !d->rtsp_probed && d->rtsp_port <= 0;
         bool want_http = !is_cam && !is_net && !d->http_probed && d->oui_vendor[0] != '\0';
+        bool want_cam_serial = is_cam && !d->http_probed && !d->serial[0];
         bool want_dns = !d->dns_probed && (!d->name[0] || (is_net && ipc_is_generic_model(d->model))) &&
                         (is_net || want_http || d->oui_vendor[0] != '\0');
-        if (!want_rtsp && !want_http && !want_dns) continue;
+        if (!want_rtsp && !want_http && !want_cam_serial && !want_dns) continue;
 
         memset(&items[nitems], 0, sizeof(items[nitems]));
         ipc_strlcpy(items[nitems].ip, d->ip, sizeof(items[nitems].ip));
         ipc_strlcpy(items[nitems].mac, d->mac, sizeof(items[nitems].mac));
+        items[nitems].http_port = d->http_port > 0 ? d->http_port : 80;
         items[nitems].check_rtsp = want_rtsp;
         items[nitems].check_http = want_http;
+        items[nitems].check_cam_serial = want_cam_serial;
         items[nitems].check_dns = want_dns;
         if (want_rtsp) d->rtsp_probed = true;
-        if (want_http) d->http_probed = true;
+        if (want_http || want_cam_serial) d->http_probed = true;
         if (want_dns) d->dns_probed = true;
         nitems++;
     }
@@ -2370,13 +2440,29 @@ void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strv
     ipc_mutex_destroy(&pool.lock);
 
     for (size_t i = 0; i < nitems; i++) {
-        if (items[i].rtsp_ok) {
+        if (items[i].rtsp_ok || items[i].extra_serial[0] || items[i].extra_firmware[0] || items[i].extra_model[0]) {
             for (size_t c = 0; c < cache->count; c++) {
                 ipc_device_t *d = cache->items[c];
                 if (!strcmp(d->ip, items[i].ip)) {
-                    if (d->rtsp_port <= 0) d->rtsp_port = 554;
-                    if (!d->firmware[0] && items[i].rtsp_banner[0]) {
-                        ipc_strlcpy(d->firmware, items[i].rtsp_banner, sizeof(d->firmware));
+                    if (items[i].rtsp_ok) {
+                        if (d->rtsp_port <= 0) d->rtsp_port = 554;
+                        if (!d->firmware[0] && items[i].rtsp_banner[0]) {
+                            ipc_strlcpy(d->firmware, items[i].rtsp_banner, sizeof(d->firmware));
+                        }
+                    }
+                    if (!d->model[0] && items[i].extra_model[0]) {
+                        ipc_strlcpy(d->model, items[i].extra_model, sizeof(d->model));
+                    }
+                    if (!d->firmware[0] && items[i].extra_firmware[0]) {
+                        ipc_strlcpy(d->firmware, items[i].extra_firmware, sizeof(d->firmware));
+                    }
+                    if (!d->serial[0] && items[i].extra_serial[0]) {
+                        char clean_sn[129];
+                        ipc_normalize_serial(items[i].extra_serial, d->model, clean_sn, sizeof(clean_sn));
+                        if (clean_sn[0] && strcmp(clean_sn, items[i].extra_serial) != 0 && !d->raw_serial[0]) {
+                            ipc_strlcpy(d->raw_serial, items[i].extra_serial, sizeof(d->raw_serial));
+                        }
+                        ipc_strlcpy(d->serial, clean_sn[0] ? clean_sn : items[i].extra_serial, sizeof(d->serial));
                     }
                 }
             }

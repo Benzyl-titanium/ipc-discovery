@@ -50,6 +50,19 @@ static void apply_oui_metadata(ipc_device_t *dev, const oui_db_t *db)
     }
 }
 
+static void normalize_device_serial(ipc_device_t *dev)
+{
+    if (!dev || !dev->serial[0]) return;
+    char cleaned[129];
+    ipc_normalize_serial(dev->serial, dev->model, cleaned, sizeof(cleaned));
+    if (cleaned[0] && strcmp(cleaned, dev->serial) != 0) {
+        if (!dev->raw_serial[0]) {
+            ipc_strlcpy(dev->raw_serial, dev->serial, sizeof(dev->raw_serial));
+        }
+        ipc_strlcpy(dev->serial, cleaned, sizeof(dev->serial));
+    }
+}
+
 static bool same_device(const ipc_device_t *a, const ipc_device_t *b)
 {
     if (a->mac[0] && b->mac[0]) return strcmp(a->mac, b->mac) == 0;
@@ -85,6 +98,7 @@ static void merge_device(ipc_device_t *dst, const ipc_device_t *src)
     }
     if (!dst->name[0] && src->name[0]) ipc_strlcpy(dst->name, src->name, sizeof(dst->name));
     if (!dst->serial[0] && src->serial[0]) ipc_strlcpy(dst->serial, src->serial, sizeof(dst->serial));
+    if (!dst->raw_serial[0] && src->raw_serial[0]) ipc_strlcpy(dst->raw_serial, src->raw_serial, sizeof(dst->raw_serial));
     if (!dst->firmware[0] && src->firmware[0]) ipc_strlcpy(dst->firmware, src->firmware, sizeof(dst->firmware));
     if (!dst->endpoint[0] && src->endpoint[0]) ipc_strlcpy(dst->endpoint, src->endpoint, sizeof(dst->endpoint));
     if (!dst->web_url[0] && src->web_url[0]) ipc_strlcpy(dst->web_url, src->web_url, sizeof(dst->web_url));
@@ -109,6 +123,7 @@ static void merge_device(ipc_device_t *dst, const ipc_device_t *src)
                     src->manufacturer_source[0] ? src->manufacturer_source : "protocol",
                     sizeof(dst->manufacturer_source));
     }
+    normalize_device_serial(dst);
 }
 
 void ipc_cache_init(ipc_cache_t *c, double online_window, double cache_ttl,
@@ -145,6 +160,7 @@ void ipc_cache_observe(ipc_cache_t *c, ipc_device_t *incoming)
 {
     if (!c || !incoming) return;
     apply_oui_metadata(incoming, &c->oui_db);
+    normalize_device_serial(incoming);
 
     ipc_device_t *primary = NULL;
     for (size_t i = 0; i < c->count; i++) {
@@ -261,7 +277,7 @@ void ipc_build_rtsp_hints(const ipc_device_t *dev, strvec_t *hints)
         snprintf(url, sizeof(url), "%s/unicast/c1/s0/live", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/unicast/c1/s1/live", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/media/video1", base); sv_add_unique(hints, url);
-    } else if (str_contains_ci(mfg, "tiandy")) {
+    } else if (str_contains_ci(mfg, "tiandy") || sv_contains(&dev->protocols, "tiandy-nvss")) {
         snprintf(url, sizeof(url), "%s/1", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/2", base); sv_add_unique(hints, url);
     } else if (str_contains_ci(mfg, "xiongmai") || sv_contains(&dev->protocols, "xiongmai-dvrip")) {
@@ -434,6 +450,9 @@ void ipc_build_result_json(ipc_cache_t *cache, const ipc_iface_t *iface,
         sb_append(sb, ",\"model\":"); sb_json_str(sb, d->model);
         sb_append(sb, ",\"name\":"); sb_json_str(sb, d->name);
         sb_append(sb, ",\"serial\":"); sb_json_str(sb, d->serial);
+        if (d->raw_serial[0]) {
+            sb_append(sb, ",\"raw_serial\":"); sb_json_str(sb, d->raw_serial);
+        }
         sb_append(sb, ",\"firmware\":"); sb_json_str(sb, d->firmware);
         sb_append(sb, ",\"endpoint\":"); sb_json_str(sb, d->endpoint);
         sb_append(sb, ",\"xaddrs\":"); sb_strvec_json(sb, &d->xaddrs);

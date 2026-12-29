@@ -790,6 +790,7 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
     socks->dvrip_fd = IPC_INVALID_SOCK;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
     socks->xiongmai_fd = IPC_INVALID_SOCK;
+    socks->tiandy_fd = IPC_INVALID_SOCK;
     socks->escp_fd = IPC_INVALID_SOCK;
     socks->layer2_fd = IPC_INVALID_SOCK;
 
@@ -871,6 +872,22 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
         }
     }
 
+    if (!cfg->no_tiandy) {
+        ipc_sock_t tfd = make_udp_socket(iface_out->name, iface_out->address, TIANDY_NVSS_SOURCE_PORT,
+                                         true, true, TIANDY_NVSS_GROUP, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(tfd)) {
+            /* Tiandy devices also answer on WS-Discovery multicast group 239.255.255.250 */
+            struct ip_mreq mreq2;
+            memset(&mreq2, 0, sizeof(mreq2));
+            if (inet_pton(AF_INET, WS_DISCOVERY_GROUP, &mreq2.imr_multiaddr) == 1 &&
+                inet_pton(AF_INET, iface_out->address, &mreq2.imr_interface) == 1) {
+                ipc_setsockopt(tfd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq2, sizeof(mreq2));
+            }
+            socks->tiandy_fd = tfd;
+            add_sock_entry(socks, tfd, "tiandy-nvss", false);
+        }
+    }
+
     /* TP-Link Easy Smart ESCP switch discovery listener (UDP 29809 -> 29808) */
     {
         ipc_sock_t efd = make_udp_socket(iface_out->name, iface_out->address, TPLINK_ESCP_SOURCE_PORT,
@@ -923,7 +940,7 @@ void ipc_close_sockets(ipc_sockset_t *socks)
     }
     socks->count = 0;
     socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd =
-        socks->xiongmai_fd = socks->escp_fd = socks->layer2_fd = IPC_INVALID_SOCK;
+        socks->xiongmai_fd = socks->tiandy_fd = socks->escp_fd = socks->layer2_fd = IPC_INVALID_SOCK;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
 }
 
@@ -1017,6 +1034,16 @@ void ipc_build_probes(ipc_probes_t *p)
     memcpy(p->xiongmai, xm_bytes, 20);
     p->xiongmai_len = 20;
 
+    /* Tiandy / SANNCE NVSS discovery probe (10-byte 0xE5E5BEBE envelope + SEEKNVSS command) */
+    static const char td_body[] = "IP\tIP\tNEWM4V00\tCMD\tSEEKNVSS\n\n\n";
+    uint16_t td_blen = (uint16_t)(sizeof(td_body) - 1);
+    memset(p->tiandy, 0, sizeof(p->tiandy));
+    write_le32(p->tiandy + 0, 0xE5E5BEBEU);
+    p->tiandy[8] = (uint8_t)(td_blen & 0xFF);
+    p->tiandy[9] = (uint8_t)(td_blen >> 8);
+    memcpy(p->tiandy + 10, td_body, td_blen);
+    p->tiandy_len = 10 + td_blen;
+
     /* TP-Link Easy Smart ESCP discovery probe (36 bytes, op=0, incremented seq, RC4 encrypted) */
     static uint16_t escp_seq = 1;
     uint16_t seq = escp_seq++;
@@ -1106,6 +1133,23 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
             strcmp(iface->broadcast, "255.255.255.255") != 0) {
             sent += (uint64_t)ipc_sendto_nb(socks->xiongmai_fd, probes->xiongmai, probes->xiongmai_len,
                                             iface->broadcast, XIONGMAI_PORT, "Xiongmai directed broadcast", warnings);
+        }
+    }
+    if (IPC_SOCK_VALID(socks->tiandy_fd) && probes->tiandy_len > 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                        TIANDY_NVSS_GROUP, TIANDY_NVSS_PORT, "Tiandy NVSS multicast", warnings);
+        sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                        TIANDY_NVSS_GROUP, TIANDY_NVSS_PORT_ALT, "Tiandy NVSS multicast", warnings);
+        sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                        WS_DISCOVERY_GROUP, TIANDY_NVSS_PORT, "Tiandy NVSS multicast", warnings);
+        sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                        WS_DISCOVERY_GROUP, TIANDY_NVSS_PORT_ALT, "Tiandy NVSS multicast", warnings);
+        sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                        "255.255.255.255", TIANDY_NVSS_PORT, "Tiandy NVSS broadcast", warnings);
+        if (!cfg->no_directed_broadcast && iface->broadcast[0] &&
+            strcmp(iface->broadcast, "255.255.255.255") != 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+                                            iface->broadcast, TIANDY_NVSS_PORT, "Tiandy NVSS directed broadcast", warnings);
         }
     }
     if (IPC_SOCK_VALID(socks->escp_fd) && probes->escp_len > 0) {

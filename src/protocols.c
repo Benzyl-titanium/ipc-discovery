@@ -370,7 +370,9 @@ void ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_devic
             ipc_strlcpy(dev->model, val, sizeof(dev->model));
         } else if (!strcmp(key, "name") && !dev->name[0]) {
             ipc_strlcpy(dev->name, val, sizeof(dev->name));
-        } else if ((!strcmp(key, "serial") || !strcmp(key, "serialnumber")) && !dev->serial[0]) {
+        } else if ((!strcmp(key, "serial") || !strcmp(key, "serialnumber") ||
+                    !strcmp(key, "sn") || !strcmp(key, "devicesn") ||
+                    !strcmp(key, "deviceid") || !strcmp(key, "factoryid")) && !dev->serial[0]) {
             ipc_strlcpy(dev->serial, val, sizeof(dev->serial));
         } else if ((!strcmp(key, "version") || !strcmp(key, "firmware")) && !dev->firmware[0]) {
             ipc_strlcpy(dev->firmware, val, sizeof(dev->firmware));
@@ -960,6 +962,134 @@ static size_t parse_tplink_escp(const uint8_t *payload, size_t len, const char *
     return 1;
 }
 
+/* ---------------- Tiandy / SANNCE NVSS UDP Discovery (SEEKNVSS / NEWM4V00) ---------------- */
+
+static bool reverse_colon_mac(const char *rev, char out[18])
+{
+    if (!out) return false;
+    out[0] = '\0';
+    if (!rev || strlen(rev) != 17) return false;
+    char o[6][3];
+    for (int i = 0; i < 6; i++) {
+        size_t pos = (size_t)i * 3;
+        if (!isxdigit((unsigned char)rev[pos]) || !isxdigit((unsigned char)rev[pos + 1])) return false;
+        if (i < 5 && rev[pos + 2] != ':') return false;
+        o[i][0] = (char)tolower((unsigned char)rev[pos]);
+        o[i][1] = (char)tolower((unsigned char)rev[pos + 1]);
+        o[i][2] = '\0';
+    }
+    snprintf(out, 18, "%s:%s:%s:%s:%s:%s", o[5], o[4], o[3], o[2], o[1], o[0]);
+    return strcmp(out, "00:00:00:00:00:00") != 0 && strcmp(out, "ff:ff:ff:ff:ff:ff") != 0;
+}
+
+static size_t parse_tiandy_nvss(const uint8_t *payload, size_t len, const char *source_ip,
+                                uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || len < 22 || len > 4096) return 0;
+    if (rd_le32(payload) != 0xE5E5BEBEU) return 0;
+
+    const char *body = (const char *)(payload + 10);
+    size_t blen = len - 10;
+    static const char MARKER[] = "NEWM4V00\t";
+    const size_t mlen = sizeof(MARKER) - 1;
+
+    const char *scan = body;
+    size_t rem = blen;
+    while (rem >= mlen) {
+        const char *hit = ipc_memmem(scan, rem, MARKER, mlen);
+        if (!hit) break;
+        const char *fstart = hit + mlen;
+        size_t frem = (size_t)((body + blen) - fstart);
+        const char *term = ipc_memmem(fstart, frem, "\n\n\n", 3);
+        size_t ulen = term ? (size_t)(term - fstart) : frem;
+
+        /* Split tab-separated fields safely (up to 48 fields) */
+        const char *fptr[48];
+        size_t      flen[48];
+        size_t      nf = 0;
+        const char *cur = fstart;
+        const char *end = fstart + ulen;
+        while (nf < 48) {
+            const char *tab = memchr(cur, '\t', (size_t)(end - cur));
+            fptr[nf] = cur;
+            flen[nf] = tab ? (size_t)(tab - cur) : (size_t)(end - cur);
+            nf++;
+            if (!tab) break;
+            cur = tab + 1;
+        }
+
+        if (nf >= 3 &&
+            flen[0] == 3 && !memcmp(fptr[0], "CMD", 3) &&
+            flen[1] == 4 && !memcmp(fptr[1], "NVSS", 4)) {
+            char tmp[193];
+            char mac[18] = "", ip[46] = "", mask[46] = "", gw[46] = "";
+            char serial12[129] = "", serial24[129] = "", fw[193] = "", model[129] = "";
+            int channels = -1, srv_port = 0, http_port = 0;
+
+            #define COPY_NVSS_FIELD(idx, dst) do { \
+                if ((idx) < nf && flen[(idx)] > 0) { \
+                    size_t _n = flen[(idx)] < sizeof(dst) - 1 ? flen[(idx)] : sizeof(dst) - 1; \
+                    memcpy((dst), fptr[(idx)], _n); (dst)[_n] = '\0'; ipc_trim(dst); \
+                } \
+            } while (0)
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(2, tmp);
+            reverse_colon_mac(tmp, mac);
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(3, tmp);
+            if (ipc_is_ipv4(tmp) && strcmp(tmp, "0.0.0.0") != 0) ipc_strlcpy(mask, tmp, sizeof(mask));
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(4, tmp);
+            if (ipc_is_ipv4(tmp) && strcmp(tmp, "0.0.0.0") != 0) ipc_strlcpy(gw, tmp, sizeof(gw));
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(6, tmp);
+            if (tmp[0]) { int v = ipc_parse_int_str(tmp, -1); if (v >= 0 && v <= 512) channels = v; }
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(7, tmp);
+            if (tmp[0]) { int v = ipc_parse_int_str(tmp, 0); if (v > 0 && v <= 65535) srv_port = v; }
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(10, tmp);
+            if (tmp[0]) { int v = ipc_parse_int_str(tmp, 0); if (v > 0 && v <= 65535) http_port = v; }
+
+            COPY_NVSS_FIELD(12, serial12);
+            COPY_NVSS_FIELD(13, fw);
+            COPY_NVSS_FIELD(22, model);
+            COPY_NVSS_FIELD(24, serial24);
+
+            tmp[0] = '\0'; COPY_NVSS_FIELD(32, tmp);
+            if (ipc_is_ipv4(tmp) && strcmp(tmp, "0.0.0.0") != 0) ipc_strlcpy(ip, tmp, sizeof(ip));
+            else if (source_ip && ipc_is_ipv4(source_ip)) ipc_strlcpy(ip, source_ip, sizeof(ip));
+
+            #undef COPY_NVSS_FIELD
+
+            if (ip[0] || mac[0] || serial24[0] || serial12[0]) {
+                ipc_device_t *dev = ipc_device_new("tiandy-nvss", source_ip, now_ms);
+                if (!dev) return 0;
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+                ipc_strlcpy(dev->subnet_mask, mask, sizeof(dev->subnet_mask));
+                ipc_strlcpy(dev->gateway, gw, sizeof(dev->gateway));
+                ipc_strlcpy(dev->manufacturer, "Tiandy", sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                ipc_strlcpy(dev->model, model, sizeof(dev->model));
+                ipc_strlcpy(dev->serial, serial24[0] ? serial24 : serial12, sizeof(dev->serial));
+                ipc_strlcpy(dev->firmware, fw, sizeof(dev->firmware));
+                if (http_port > 0) dev->http_port = http_port;
+                if (srv_port > 0) dev->command_port = srv_port;
+                if (channels >= 0) dev->video_sources = channels;
+                if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+                out_list[0] = dev;
+                return 1;
+            }
+        }
+
+        if (!term) break;
+        scan = term + 3;
+        rem = (size_t)((body + blen) - scan);
+    }
+    return 0;
+}
+
 /* ---------------- UDP Entry Point ---------------- */
 
 size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
@@ -974,6 +1104,9 @@ size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *sou
     if (n > 0) return n;
 
     n = parse_xiongmai_udp(payload, len, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    n = parse_tiandy_nvss(payload, len, source_ip, now_ms, out_list, max_out);
     if (n > 0) return n;
 
     n = parse_tplink_escp(payload, len, source_ip, now_ms, out_list, max_out);

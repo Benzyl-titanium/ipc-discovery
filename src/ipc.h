@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.3.5-c"
+#define IPC_VERSION              "1.3.6-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -15,6 +15,10 @@
 #define DAHUA_DHIP_GROUP         "239.255.255.251"
 #define DHIP_HEADER_SIZE         32
 #define XIONGMAI_PORT            34569
+#define TIANDY_NVSS_GROUP        "234.56.78.9"
+#define TIANDY_NVSS_PORT         3000
+#define TIANDY_NVSS_PORT_ALT     4000
+#define TIANDY_NVSS_SOURCE_PORT  6001
 #define TPLINK_ESCP_PORT         29808
 #define TPLINK_ESCP_SOURCE_PORT  29809
 
@@ -141,6 +145,7 @@ typedef struct {
     bool   no_sadp;
     bool   no_dahua;
     bool   no_xiongmai;
+    bool   no_tiandy;
     bool   no_directed_broadcast;
 } ipc_config_t;
 
@@ -164,6 +169,7 @@ typedef struct {
     char     model[129];
     char     name[129];
     char     serial[129];
+    char     raw_serial[129];
     char     firmware[193];
     char     endpoint[257];
     char     web_url[257];
@@ -216,6 +222,8 @@ typedef struct {
     size_t  dhip_len;
     uint8_t xiongmai[20];
     size_t  xiongmai_len;
+    uint8_t tiandy[64];
+    size_t  tiandy_len;
     uint8_t escp[40];
     size_t  escp_len;
 } ipc_probes_t;
@@ -236,6 +244,7 @@ typedef struct {
     ipc_sock_t       dvrip_fd;
     ipc_sock_t       dhip_fds[3];
     ipc_sock_t       xiongmai_fd;
+    ipc_sock_t       tiandy_fd;
     ipc_sock_t       escp_fd;
     ipc_sock_t       layer2_fd;
 } ipc_sockset_t;
@@ -285,6 +294,8 @@ void     ipc_build_web_url(const char *ip, int port, const char *scheme, char *o
 bool     ipc_extract_url_host(const char *url, char *host, size_t host_sz, int *port_out);
 void     ipc_extract_rtsp_urls(const char *text, strvec_t *out);
 void     ipc_percent_decode(char *s);
+void     ipc_normalize_serial(const char *raw_sn, const char *model,
+                              char *clean_out, size_t clean_sz);
 void     ipc_warning_once(strvec_t *warnings, const char *msg);
 bool     ipc_is_active_camera_protocol(const char *proto);
 bool     ipc_is_network_device_protocol(const char *proto);

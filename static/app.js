@@ -12,6 +12,7 @@
     'dahua-dhip': { label: 'DHIP', cls: 'proto-dahua' },
     'dahua-http': { label: 'DH-HTTP', cls: 'proto-dahua' },
     'xiongmai-dvrip': { label: 'XM', cls: 'proto-xm' },
+    'tiandy-nvss': { label: 'NVSS', cls: 'proto-tiandy' },
     'tplink-escp': { label: 'TP-ESCP', cls: 'proto-netdev' },
     'tplink-switch-http': { label: 'TP-Switch', cls: 'proto-netdev' },
     'switch-http': { label: 'Switch', cls: 'proto-netdev' },
@@ -79,6 +80,7 @@
     cfgSadp: document.getElementById('cfg-sadp'),
     cfgDahua: document.getElementById('cfg-dahua'),
     cfgXiongmai: document.getElementById('cfg-xiongmai'),
+    cfgTiandy: document.getElementById('cfg-tiandy'),
     cfgDirectedBcast: document.getElementById('cfg-directed-bcast'),
 
     statTotal: document.getElementById('stat-total'),
@@ -345,6 +347,7 @@
     els.cfgSadp.checked = Boolean(cfg.enable_sadp);
     els.cfgDahua.checked = Boolean(cfg.enable_dahua);
     if (els.cfgXiongmai) els.cfgXiongmai.checked = cfg.enable_xiongmai !== false;
+    if (els.cfgTiandy) els.cfgTiandy.checked = cfg.enable_tiandy !== false;
     els.cfgDirectedBcast.checked = Boolean(cfg.directed_broadcast);
   }
 
@@ -672,7 +675,12 @@
       ['OUI 厂商提示', display(device.oui_vendor)],
       ['设备型号', display(device.model)],
       ['设备名称', display(device.name)],
-      ['序列号 (SN)', display(device.serial)],
+      ['序列号 (SN)', display(device.serial)]
+    ];
+    if (device.raw_serial && device.raw_serial !== device.serial) {
+      rows.push(['完整出厂编码', display(device.raw_serial)]);
+    }
+    rows.push(
       ['固件版本', display(device.firmware)],
       ['Endpoint / UUID', display(device.endpoint)],
       ['Web 管理地址', normalizeAdminUrl(device) || display(device.web_url)],
@@ -685,7 +693,7 @@
       ['累计报文次数', display(device.responses)],
       ['XAddrs 列表', (device.xaddrs || []).join('\n') || '-'],
       ['ONVIF Scopes', (device.scopes || []).join('\n') || '-']
-    ];
+    );
 
     const httpOnly = Array.isArray(device.protocols) && device.protocols.every(function (p) {
       return p === 'hikvision-isapi' || p === 'uniview-lapi' || p === 'onvif-http' || p === 'dahua-http';
@@ -905,6 +913,7 @@
       enable_sadp: els.cfgSadp.checked,
       enable_dahua: els.cfgDahua.checked,
       enable_xiongmai: els.cfgXiongmai ? els.cfgXiongmai.checked : true,
+      enable_tiandy: els.cfgTiandy ? els.cfgTiandy.checked : true,
       directed_broadcast: els.cfgDirectedBcast.checked
     };
     state.busy = true;
