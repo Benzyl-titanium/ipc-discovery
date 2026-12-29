@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 static volatile int g_stop_flag = 0;
 
@@ -77,7 +80,7 @@ static void print_usage(const char *prog)
         "  --readonly                只读模式：禁止通过 Web API 修改配置或触发扫描 (环境变量 IPC_READONLY)\n"
         "  --disable-temp-route      禁止通过 Web API 创建临时内核路由/辅助 IP (环境变量 IPC_DISABLE_TEMP_ROUTE)\n"
         "  --no-autostart            启动 Web 服务时不自动开启后台扫描引擎\n"
-        "  --open-browser            启动 Web 服务后自动打开默认浏览器 (Windows)\n"
+        "  --open-browser            启动 Web 服务后自动打开默认浏览器 (Windows / macOS / Linux)\n"
         "  --access-log              打印 HTTP 访问日志\n\n"
         "Discovery Options:\n"
         "  -i, --interface IFACE     指定扫描网卡，例如 br-lan / eth0 (默认自动选择)\n"
@@ -344,11 +347,15 @@ int main(int argc, char **argv)
     if (!ipc_is_root()) {
 #ifdef _WIN32
         fprintf(stderr,
-                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈）全部可用；"
+                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈 / TP-Link）全部可用；"
                 "如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
+#elif defined(__APPLE__)
+        fprintf(stderr,
+                "提示: 当前以普通用户运行。主动发现协议全部可用，二层邻居自动读取系统 ARP 表；"
+                "如需三层自动临时路由/辅助 IP，请使用 sudo 运行。\n");
 #else
         fprintf(stderr,
-                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈）全部可用，"
+                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈 / TP-Link）全部可用，"
                 "二层邻居已自动切换为读取 /proc/net/arp。\n");
 #endif
     }
@@ -408,16 +415,38 @@ int main(int argc, char **argv)
     }
     fflush(stdout);
 
-#ifdef _WIN32
     if (open_browser) {
         char url[128];
         const char *bhost = (!strcmp(host, "0.0.0.0") || !strcmp(host, "::") || !host[0]) ? "127.0.0.1" : host;
         snprintf(url, sizeof(url), "http://%s:%d/", bhost, port);
+#ifdef _WIN32
         ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
-    }
 #else
-    (void)open_browser;
+        const char *opener = NULL;
+#ifdef __APPLE__
+        opener = "/usr/bin/open";
+#else
+        if ((getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) && geteuid() != 0)
+            opener = "/usr/bin/xdg-open";
 #endif
+        if (opener) {
+            pid_t p1 = fork();
+            if (p1 == 0) {
+                if (fork() == 0) {
+                    int dn = open("/dev/null", O_RDWR);
+                    if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+                    char *av[] = { (char *)opener, url, NULL };
+                    execv(opener, av);
+                    _exit(0);
+                }
+                _exit(0);
+            } else if (p1 > 0) {
+                int st = 0;
+                while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+            }
+        }
+#endif
+    }
 
     ipc_http_serve_forever(httpd, &g_stop_flag);
 

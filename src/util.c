@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #ifndef _WIN32
+#include <signal.h>
 #include <sys/wait.h>
 #endif
 
@@ -334,6 +335,24 @@ bool ipc_is_root(void)
         FreeSid(admin_group);
     }
     return is_admin != FALSE;
+#elif defined(__linux__)
+    if (geteuid() == 0) return true;
+    /* Also recognize CAP_NET_ADMIN (bit 12) when granted via setcap or systemd AmbientCapabilities */
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp) {
+        char line[128];
+        bool has_cap = false;
+        while (fgets(line, sizeof(line), fp)) {
+            if (!strncmp(line, "CapEff:", 7)) {
+                unsigned long long cap = strtoull(line + 7, NULL, 16);
+                if (cap & (1ULL << 12)) has_cap = true;
+                break;
+            }
+        }
+        fclose(fp);
+        if (has_cap) return true;
+    }
+    return false;
 #else
     return geteuid() == 0;
 #endif
@@ -1021,7 +1040,7 @@ void ipc_iface_to_json(const ipc_iface_t *iface, strbuf_t *sb)
 
 const char *ipc_find_ip_bin(void)
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     return NULL;
 #else
     static const char *const paths[] = { "/sbin/ip", "/usr/sbin/ip", "/bin/ip", "/usr/bin/ip", NULL };

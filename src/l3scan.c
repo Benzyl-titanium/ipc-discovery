@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef __linux__
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
@@ -270,6 +270,9 @@ static bool arp_probe_ip_free(const char *iface_name, const char *target_ip,
     ULONG mac_len = 6;
     DWORD rc = SendARP((IPAddr)tip.s_addr, 0, mac_buf, &mac_len);
     return (rc != NO_ERROR);
+#elif defined(__APPLE__)
+    (void)iface_name; (void)target_ip; (void)sender_mac_hex; (void)timeout_ms;
+    return true;
 #else
     if (!iface_name || !target_ip || !sender_mac_hex || strlen(sender_mac_hex) != 17) return true;
     uint8_t mac[6];
@@ -546,6 +549,116 @@ void temp_route_cleanup(temp_route_mgr_t *mgr)
             row.dwForwardType = MIB_IPROUTE_TYPE_INDIRECT;
             row.dwForwardProto = MIB_IPPROTO_NETMGMT;
             DeleteIpForwardEntry(&row);
+        }
+    }
+    mgr->change_count = 0;
+    unregister_active_mgr(mgr);
+}
+
+#elif defined(__APPLE__)
+
+bool temp_route_setup(temp_route_mgr_t *mgr, strvec_t *warnings, char *err, size_t err_sz)
+{
+    if (!mgr->iface.name[0]) return true;
+    if (!ipc_is_root()) {
+        ipc_warning_once(warnings,
+            "非 root 权限无法创建 macOS 临时路由/辅助 IP（如需免路由跨网段请使用 sudo 运行）；当前仅依赖系统已有路由");
+        return true;
+    }
+
+    if (mgr->gateway[0]) {
+        uint32_t gw = 0;
+        if (!parse_ipv4_u32(mgr->gateway, &gw) || is_bad_l3_ip(gw)) {
+            if (err) snprintf(err, err_sz, "无效的临时路由网关地址: %s", mgr->gateway);
+            return false;
+        }
+    }
+
+    uint32_t local_ip = 0, local_mask = 0;
+    bool has_local_net = parse_ipv4_u32(mgr->iface.address, &local_ip) &&
+                         parse_ipv4_u32(mgr->iface.netmask, &local_mask);
+    uint32_t local_net = local_ip & local_mask;
+
+    strvec_t existing_arp;
+    sv_init(&existing_arp);
+    ipc_device_t *arp_devs[256];
+    size_t an = ipc_read_proc_arp(NULL, "", arp_devs, 256, ipc_now_ms());
+    for (size_t i = 0; i < an; i++) {
+        sv_add_unique(&existing_arp, arp_devs[i]->ip);
+        ipc_device_free(arp_devs[i]);
+    }
+
+    net_cidr_t nets[32];
+    size_t ncnt = extract_l3_networks(mgr->subnet_spec, nets, 32);
+    register_active_mgr(mgr);
+
+    for (size_t i = 0; i < ncnt && mgr->change_count < 32; i++) {
+        uint32_t nmask = ~0U << (32 - nets[i].prefixlen);
+        if (has_local_net && (nets[i].net & local_mask) == local_net && nmask >= local_mask)
+            continue;
+        char nstr[46], cidr[64], cmd_err[256];
+        u32_to_ipv4(nets[i].net, nstr);
+        snprintf(cidr, sizeof(cidr), "%s/%d", nstr, nets[i].prefixlen);
+
+        if (mgr->gateway[0]) {
+            char *av[] = { "/sbin/route", "-n", "add", "-net", cidr, mgr->gateway, NULL };
+            int rc = ipc_run_cmd_argv("/sbin/route", av, NULL, 0, cmd_err, sizeof(cmd_err), 3000);
+            if (rc == 0) {
+                temp_net_change_t *ch = &mgr->changes[mgr->change_count++];
+                ipc_strlcpy(ch->cidr, cidr, sizeof(ch->cidr));
+                ipc_strlcpy(ch->dev, mgr->iface.name, sizeof(ch->dev));
+                ipc_strlcpy(ch->gw, mgr->gateway, sizeof(ch->gw));
+                ch->is_addr = false;
+                char label[256];
+                snprintf(label, sizeof(label), "route %s via %s", cidr, mgr->gateway);
+                sv_add_unique(&mgr->applied_items, label);
+            } else if (!strstr(cmd_err, "File exists")) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "添加 macOS 临时网关路由 %s via %s 失败: %s", cidr, mgr->gateway, cmd_err);
+                ipc_warning_once(warnings, msg);
+            }
+        } else if (mgr->add_temp_ip && nets[i].prefixlen <= 30) {
+            char cand[46];
+            if (pick_temp_source_ip(nets[i], mgr->iface.name, mgr->iface.mac, &existing_arp, cand)) {
+                char ac[64];
+                snprintf(ac, sizeof(ac), "%s/%d", cand, nets[i].prefixlen);
+                char *av[] = { "/sbin/ifconfig", mgr->iface.name, "alias", ac, "up", NULL };
+                int rc = ipc_run_cmd_argv("/sbin/ifconfig", av, NULL, 0, cmd_err, sizeof(cmd_err), 3000);
+                if (rc == 0) {
+                    temp_net_change_t *ch = &mgr->changes[mgr->change_count++];
+                    ipc_strlcpy(ch->cidr, cand, sizeof(ch->cidr));
+                    ipc_strlcpy(ch->dev, mgr->iface.name, sizeof(ch->dev));
+                    ch->is_addr = true;
+                    sv_add_unique(&mgr->temp_ips, cand);
+                    char label[256];
+                    snprintf(label, sizeof(label), "temp-ip %s on %s", ac, mgr->iface.name);
+                    sv_add_unique(&mgr->applied_items, label);
+                    ipc_sleep_ms(200);
+                } else {
+                    char msg[512];
+                    snprintf(msg, sizeof(msg), "添加 macOS 临时辅助 IP %s 失败: %s", ac, cmd_err);
+                    ipc_warning_once(warnings, msg);
+                }
+            }
+        }
+    }
+
+    sv_free(&existing_arp);
+    return true;
+}
+
+void temp_route_cleanup(temp_route_mgr_t *mgr)
+{
+    if (!mgr || mgr->cleaned) return;
+    mgr->cleaned = true;
+    for (size_t k = mgr->change_count; k > 0; k--) {
+        temp_net_change_t *ch = &mgr->changes[k - 1];
+        if (ch->is_addr) {
+            char *av[] = { "/sbin/ifconfig", ch->dev, "-alias", ch->cidr, NULL };
+            ipc_run_cmd_argv("/sbin/ifconfig", av, NULL, 0, NULL, 0, 2500);
+        } else {
+            char *av[] = { "/sbin/route", "-n", "delete", "-net", ch->cidr, ch->gw, NULL };
+            ipc_run_cmd_argv("/sbin/route", av, NULL, 0, NULL, 0, 2500);
         }
     }
     mgr->change_count = 0;

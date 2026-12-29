@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef __linux__
 #include <linux/if_packet.h>
 #endif
 
@@ -320,7 +320,7 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
         pkt_buf[n] = '\0';
 
         uint64_t now_ms = ipc_now_ms();
-#ifndef _WIN32
+#ifdef __linux__
         if (entry->is_layer2) {
             struct sockaddr_ll *sll = (struct sockaddr_ll *)&ss;
             if (sll->sll_pkttype == PACKET_OUTGOING) continue;

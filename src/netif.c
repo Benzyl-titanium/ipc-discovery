@@ -5,11 +5,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef __linux__
 #include <dirent.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#elif defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #endif
@@ -113,6 +119,88 @@ bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t
     size_t n = ipc_available_interfaces(list, MAX_IFACES);
     for (size_t i = 0; i < n; i++) {
         if (!strcasecmp(list[i].name, name) || !strcmp(list[i].address, name)) {
+            *out = list[i];
+            return true;
+        }
+    }
+    if (err) snprintf(err, err_sz, "interface not found or down: %s", name);
+    return false;
+}
+
+#elif defined(__APPLE__)
+
+size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
+{
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || !ifas) return 0;
+
+    size_t count = 0;
+    for (struct ifaddrs *ifa = ifas; ifa && count < max_out; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+
+        char ip_str[46] = "";
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) continue;
+        if (!strcmp(ip_str, "0.0.0.0") || !strncmp(ip_str, "127.", 4)) continue;
+
+        bool dup = false;
+        for (size_t i = 0; i < count; i++) {
+            if (!strcmp(out[i].name, ifa->ifa_name)) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        ipc_iface_t item;
+        memset(&item, 0, sizeof(item));
+        ipc_strlcpy(item.name, ifa->ifa_name, sizeof(item.name));
+        ipc_strlcpy(item.address, ip_str, sizeof(item.address));
+        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+            struct sockaddr_in *nm = (struct sockaddr_in *)ifa->ifa_netmask;
+            inet_ntop(AF_INET, &nm->sin_addr, item.netmask, sizeof(item.netmask));
+        }
+        if (!item.netmask[0]) ipc_strlcpy(item.netmask, "255.255.255.0", sizeof(item.netmask));
+        if ((ifa->ifa_flags & IFF_BROADCAST) && ifa->ifa_broadaddr &&
+            ifa->ifa_broadaddr->sa_family == AF_INET) {
+            struct sockaddr_in *br = (struct sockaddr_in *)ifa->ifa_broadaddr;
+            inet_ntop(AF_INET, &br->sin_addr, item.broadcast, sizeof(item.broadcast));
+        }
+        if (!item.broadcast[0] || !strcmp(item.broadcast, "0.0.0.0")) {
+            calc_broadcast(item.address, item.netmask, item.broadcast);
+        }
+        item.ifindex = (uint32_t)if_nametoindex(ifa->ifa_name);
+        out[count++] = item;
+    }
+
+    /* Second pass: attach link-layer MAC addresses from AF_LINK */
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+        struct sockaddr_dl *sdl = (struct sockaddr_dl *)ifa->ifa_addr;
+        if (sdl->sdl_alen != 6) continue;
+        const uint8_t *ll = (const uint8_t *)LLADDR(sdl);
+        for (size_t i = 0; i < count; i++) {
+            if (!strcmp(out[i].name, ifa->ifa_name) && !out[i].mac[0]) {
+                ipc_format_mac_bytes(ll, out[i].mac);
+                break;
+            }
+        }
+    }
+
+    freeifaddrs(ifas);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    return count;
+}
+
+bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz)
+{
+    memset(out, 0, sizeof(*out));
+    if (!name || !*name) {
+        if (err) ipc_strlcpy(err, "invalid interface name", err_sz);
+        return false;
+    }
+    ipc_iface_t list[MAX_IFACES];
+    size_t n = ipc_available_interfaces(list, MAX_IFACES);
+    for (size_t i = 0; i < n; i++) {
+        if (!strcmp(list[i].name, name) || !strcmp(list[i].address, name)) {
             *out = list[i];
             return true;
         }
@@ -228,18 +316,20 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
 
 static int iface_rank(const char *name, int *subrank)
 {
-    static const char *const preferred[] = { "eth0", "eno1", "enp0s3", "br0", "br-lan", "lan", NULL };
+    static const char *const preferred[] = { "eth0", "en0", "eno1", "enp0s3", "br0", "br-lan", "lan", NULL };
     *subrank = 0;
     for (int i = 0; preferred[i]; i++) {
         if (!strcmp(name, preferred[i])) { *subrank = i; return 0; }
     }
     if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2) ||
         ipc_strcasestr(name, "ethernet") || strstr(name, "以太网")) return 1;
-    if (!strncmp(name, "br", 2)) return 2;
+    if (!strncmp(name, "br", 2) && strncmp(name, "bridge", 6) != 0) return 2;
     if (!strncmp(name, "wl", 2) || ipc_strcasestr(name, "wi-fi") ||
         ipc_strcasestr(name, "wlan") || strstr(name, "无线")) return 3;
     if (!strncmp(name, "docker", 6) || !strncmp(name, "veth", 4) || !strncmp(name, "virbr", 5) ||
         !strncmp(name, "cni", 3) || !strncmp(name, "flannel", 7) || !strncmp(name, "tailscale", 9) ||
+        !strncmp(name, "utun", 4) || !strncmp(name, "awdl", 4) || !strncmp(name, "llw", 3) ||
+        !strncmp(name, "bridge", 6) || !strncmp(name, "ap", 2) ||
         !strncmp(name, "tun", 3) || !strncmp(name, "tap", 3) || !strncmp(name, "wg", 2) ||
         !strncmp(name, "zt", 2) || ipc_strcasestr(name, "vmware") || ipc_strcasestr(name, "virtual") ||
         ipc_strcasestr(name, "vethernet") || ipc_strcasestr(name, "hyper-v") ||
@@ -413,7 +503,7 @@ static ipc_sock_t make_sadp6_socket(uint32_t ifidx)
 
 static ipc_sock_t make_layer2_socket(const char *iface, int *err_no)
 {
-#ifdef _WIN32
+#ifndef __linux__
     (void)iface;
     if (err_no) *err_no = 0;
     return IPC_INVALID_SOCK;
@@ -564,6 +654,9 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
 #ifdef _WIN32
         ipc_warning_once(warnings,
             "Windows 原生模式：主动协议全部可用，二层邻居已自动读取 Windows 内核 ARP 表 (GetIpNetTable)");
+#elif defined(__APPLE__)
+        ipc_warning_once(warnings,
+            "macOS 原生模式：主动协议全部可用，二层邻居已自动读取系统 ARP 表");
 #else
         if (l2_err == EPERM || l2_err == EACCES) {
             ipc_warning_once(warnings,
@@ -845,7 +938,56 @@ size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
     }
     free(tbl);
     return count;
-#else
+#elif defined(__APPLE__)
+    char *out_buf = calloc(1, 32768);
+    if (!out_buf) return 0;
+    char *av[] = { "/usr/sbin/arp", "-an", NULL };
+    ipc_run_cmd_argv("/usr/sbin/arp", av, out_buf, 32768, NULL, 0, 2500);
+
+    size_t count = 0;
+    char *save = NULL;
+    for (char *line = ipc_strtok_r(out_buf, "\r\n", &save); line && count < max_out;
+         line = ipc_strtok_r(NULL, "\r\n", &save)) {
+        /* Format: "? (192.168.1.64) at 84:9a:40:c:49:a on en0 ifscope [ethernet]" */
+        const char *lp = strchr(line, '(');
+        const char *rp = lp ? strchr(lp + 1, ')') : NULL;
+        const char *at = rp ? strstr(rp + 1, " at ") : NULL;
+        if (!lp || !rp || !at) continue;
+        char ip[46];
+        size_t iplen = (size_t)(rp - (lp + 1));
+        if (iplen == 0 || iplen >= sizeof(ip)) continue;
+        memcpy(ip, lp + 1, iplen); ip[iplen] = '\0';
+        if (!ipc_is_ipv4(ip) || !strcmp(ip, "0.0.0.0") ||
+            !strncmp(ip, "224.", 4) || !strncmp(ip, "239.", 4)) continue;
+
+        const char *mstart = at + 4;
+        const char *onp = strstr(mstart, " on ");
+        if (!onp) continue;
+        if (iface_name && *iface_name) {
+            const char *dev = onp + 4;
+            size_t dlen = strlen(iface_name);
+            if (strncmp(dev, iface_name, dlen) != 0 ||
+                (dev[dlen] != '\0' && dev[dlen] != ' ' && dev[dlen] != '\t')) continue;
+        }
+        /* macOS arp strips leading zeros (e.g. a:b:c:d:e:f); parse 6 hex octets cleanly */
+        unsigned b0, b1, b2, b3, b4, b5;
+        if (sscanf(mstart, "%x:%x:%x:%x:%x:%x", &b0, &b1, &b2, &b3, &b4, &b5) != 6) continue;
+        if (b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255 || b4 > 255 || b5 > 255) continue;
+        uint8_t mb[6] = { (uint8_t)b0, (uint8_t)b1, (uint8_t)b2, (uint8_t)b3, (uint8_t)b4, (uint8_t)b5 };
+        char mac[18];
+        ipc_format_mac_bytes(mb, mac);
+        if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) continue;
+        if (local_mac && *local_mac && !strcmp(mac, local_mac)) continue;
+
+        ipc_device_t *d = ipc_device_new("arp", ip, now_ms);
+        if (!d) continue;
+        ipc_strlcpy(d->ip, ip, sizeof(d->ip));
+        ipc_strlcpy(d->mac, mac, sizeof(d->mac));
+        out_list[count++] = d;
+    }
+    free(out_buf);
+    return count;
+#else /* Linux */
     FILE *fp = fopen("/proc/net/arp", "r");
     if (!fp) return 0;
     char line[256];

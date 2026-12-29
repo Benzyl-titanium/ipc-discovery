@@ -2,7 +2,7 @@
 
 # IPC Discovery Web (C Native)
 
-**零第三方依赖、真正单文件、跨平台（Linux / OpenWrt / Windows）的 C 语言原生安防摄像机（IPC）与网络视频设备发现 Web 控制台 & CLI 工具**
+**零第三方依赖、真正单文件、跨平台（Linux / OpenWrt / macOS / Windows）的 C 语言原生安防摄像机（IPC）与网络视频设备发现 Web 控制台 & CLI 工具**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Benzyl-titanium/ipc-discovery/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Benzyl-titanium/ipc-discovery?style=flat-square&label=Release)](https://github.com/Benzyl-titanium/ipc-discovery/releases)
@@ -10,7 +10,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen?style=flat-square)](#核心特性)
 [![Binary Size](https://img.shields.io/badge/Single%20Binary-~270%20KB-blue?style=flat-square)](#性能与资源占用)
 [![Memory](https://img.shields.io/badge/RAM%20RSS-~400%20KB-success?style=flat-square)](#性能与资源占用)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20OpenWrt%20%7C%20Windows%20%7C%20ARM64%20%7C%20MIPS-orange?style=flat-square)](#交叉编译支持)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20OpenWrt%20%7C%20macOS%20%7C%20Windows-orange?style=flat-square)](#交叉编译支持)
 [![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
 
 [界面预览](#界面预览) • [核心特性](#核心特性) • [快速开始](#快速开始) • [交叉编译](#交叉编译支持) • [服务安装](#安装为系统服务) • [安全加固](#安全加固与认证) • [API 文档](#http-json-api) • [命令行模式](#命令行模式cli)
@@ -125,23 +125,53 @@ flowchart LR
 opkg install ./ipc-discovery-web_1.3.0_linux-aarch64.ipk
 ```
 
-#### Windows（原生单文件 `.exe`，零依赖）
+#### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.3.0-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.3.2-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.3.0-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.3.2-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.3.0-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.3.2-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
-#### 通用 Linux（`.tar.gz` 静态包）
+#### macOS（Apple Silicon + Intel 通用单文件，随用随开、免常驻）
+
+下载 `ipc-discovery-web-v1.3.2-macos-universal.zip` 解压后：
+
+```bash
+# 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.3.2-macos-universal
+
+# 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
+./ipc-discovery-web --open-browser
+# 或直接双击包内的「启动-IPC发现控制台.command」
+
+# 如需三层跨网段自动挂载临时辅助 IP/路由，使用 sudo 运行
+sudo ./ipc-discovery-web --open-browser
+```
+
+#### 桌面 Linux / Arch Linux（随用随开，免常驻、免 sudo）
+
+```bash
+# 源码编译或下载 linux-x86_64 包后，单文件拷贝到 /usr/local/bin 即可
+sudo install -m 0755 ./ipc-discovery-web /usr/local/bin/ipc-discovery-web
+sudo ln -sf /usr/local/bin/ipc-discovery-web /usr/local/bin/ipc-discovery
+
+# 可选：授予最小网络能力后，无需 sudo 也能完整支持二层实时嗅探与三层临时路由
+sudo setcap cap_net_raw,cap_net_admin=ep /usr/local/bin/ipc-discovery-web
+
+# 随用随开并自动弹出浏览器，用完 Ctrl+C 退出，不驻留后台服务
+ipc-discovery-web --open-browser
+```
+
+#### 服务器 Linux（常驻 `systemd` 服务安装）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.3.0-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.3.0-linux-x86_64
+tar -xzf ipc-discovery-web-v1.3.2-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.3.2-linux-x86_64
 sudo sh ./install.sh
 ```
 

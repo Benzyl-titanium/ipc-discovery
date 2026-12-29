@@ -388,7 +388,14 @@ static inline char *ipc_strtok_r(char *s, const char *delim, char **saveptr)
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#define IPC_PLATFORM_NAME "macos"
+#ifndef IPV6_ADD_MEMBERSHIP
+#define IPV6_ADD_MEMBERSHIP IPV6_JOIN_GROUP
+#endif
+#else
 #define IPC_PLATFORM_NAME "linux"
+#endif
 
 typedef int            ipc_sock_t;
 #define IPC_INVALID_SOCK (-1)
@@ -467,7 +474,11 @@ static inline int ipc_poll(ipc_pollfd_t *fds, ipc_nfds_t nfds, int timeout_ms)
 
 static inline ptrdiff_t ipc_send_nosig(ipc_sock_t s, const void *buf, size_t len)
 {
+#ifdef MSG_NOSIGNAL
     return send(s, buf, len, MSG_NOSIGNAL);
+#else
+    return send(s, buf, len, 0);
+#endif
 }
 
 static inline ptrdiff_t ipc_recv_data(ipc_sock_t s, void *buf, size_t len)

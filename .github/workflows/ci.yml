@@ -115,6 +115,10 @@ jobs:
             target: riscv64-linux-musl
           - arch: windows-x86_64
             target: x86_64-windows-gnu
+          - arch: macos-arm64
+            target: aarch64-macos
+          - arch: macos-x86_64
+            target: x86_64-macos
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -131,6 +135,10 @@ jobs:
             make windows
             file ./ipc-discovery-web.exe
             ls -lh ./ipc-discovery-web.exe
+          elif [ "${{ matrix.arch }}" = "macos-arm64" ] || [ "${{ matrix.arch }}" = "macos-x86_64" ]; then
+            make CC="zig cc -target ${{ matrix.target }}" STATIC=0 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11"
+            file ./ipc-discovery-web
+            ls -lh ./ipc-discovery-web
           else
             make CC="zig cc -target ${{ matrix.target }}" STATIC=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -s"
             file ./ipc-discovery-web

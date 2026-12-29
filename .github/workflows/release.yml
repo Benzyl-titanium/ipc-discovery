@@ -113,9 +113,52 @@ jobs:
           name: pkg-windows-x86_64
           path: release_out/*.exe
 
+  build-macos:
+    name: Build macOS Universal Binary (arm64 + x86_64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile Universal macOS binary (Apple Silicon + Intel)
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG_NAME="${{ inputs.tag }}"
+          fi
+          clang -O2 -Wall -Wextra -Werror -std=gnu11 -arch arm64 -arch x86_64 -Isrc \
+            src/util.c src/netif.c src/protocols.c src/cache.c src/l3scan.c src/engine.c src/http.c src/main.c \
+            -lpthread -o ./ipc-discovery-web
+          strip -x ./ipc-discovery-web
+          codesign -f -s - ./ipc-discovery-web
+          lipo -info ./ipc-discovery-web
+          ./ipc-discovery-web --version
+          ./ipc-discovery-web --list-interfaces --json
+
+          PKG_DIR="ipc-discovery-web-${TAG_NAME}-macos-universal"
+          mkdir -p "release_out/${PKG_DIR}"
+          cp ./ipc-discovery-web "release_out/${PKG_DIR}/ipc-discovery-web"
+          cp ./README.md ./LICENSE "release_out/${PKG_DIR}/"
+          cat > "release_out/${PKG_DIR}/启动-IPC发现控制台.command" <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          exec ./ipc-discovery-web --open-browser
+          EOF
+          chmod 0755 "release_out/${PKG_DIR}/ipc-discovery-web" \
+                     "release_out/${PKG_DIR}/启动-IPC发现控制台.command"
+          (cd release_out && zip -r "ipc-discovery-web-${TAG_NAME}-macos-universal.zip" "${PKG_DIR}")
+          rm -rf "release_out/${PKG_DIR}"
+          ls -lh release_out/
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: release_out/*.zip
+
   publish:
     name: Publish GitHub Release
-    needs: [ build-linux, build-windows ]
+    needs: [ build-linux, build-windows, build-macos ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -129,7 +172,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.ipk *.exe | tee SHA256SUMS.txt
+          sha256sum *.tar.gz *.ipk *.exe *.zip | tee SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -140,4 +183,5 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.ipk
             artifacts/*.exe
+            artifacts/*.zip
             artifacts/SHA256SUMS.txt
