@@ -16,28 +16,32 @@ OBJS     := $(SRCS:.c=.o)
 TEST_BIN := test_suite
 TEST_SRCS:= tests/test_suite.c src/util.c src/protocols.c src/cache.c src/l3scan.c src/netif.c
 
-.PHONY: all assets test test-asan clean strip install uninstall
+.PHONY: all assets test test-asan windows clean strip install uninstall
 
 all: $(TARGET)
 
 assets:
 	python3 scripts/gen_assets.py
 
-test: $(TEST_SRCS) src/ipc.h
+windows:
+	zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra -Werror -std=gnu11 -s -Isrc \
+		$(SRCS) -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o ipc-discovery-web.exe
+
+test: $(TEST_SRCS) src/ipc.h src/compat.h
 	$(CC) $(CFLAGS) -Isrc -o $(TEST_BIN) $(TEST_SRCS) $(LDFLAGS)
 	./$(TEST_BIN)
 
-test-asan: $(TEST_SRCS) src/ipc.h
+test-asan: $(TEST_SRCS) src/ipc.h src/compat.h
 	$(CC) -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 -Isrc -o $(TEST_BIN) $(TEST_SRCS) -lpthread
 	./$(TEST_BIN)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/http.o: src/http.c src/ipc.h src/static_assets.h
+src/http.o: src/http.c src/ipc.h src/compat.h src/static_assets.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/%.o: src/%.c src/ipc.h
+src/%.o: src/%.c src/ipc.h src/compat.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 strip: $(TARGET)
@@ -55,4 +59,4 @@ uninstall:
 	rm -rf "$(DESTDIR)$(PREFIX)/share/ipc-discovery"
 
 clean:
-	rm -f $(TARGET) $(TEST_BIN) $(OBJS) ipc-discovery-web-*
+	rm -f $(TARGET) $(TARGET).exe $(TEST_BIN) $(OBJS) ipc-discovery-web-*

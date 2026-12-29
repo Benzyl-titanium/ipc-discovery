@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,7 +209,7 @@ static bool dev_is_confirmed_camera(const ipc_device_t *dev)
 static bool str_contains_ci(const char *hay, const char *needle)
 {
     if (!hay || !needle || !*needle) return false;
-    return strcasestr(hay, needle) != NULL;
+    return ipc_strcasestr(hay, needle) != NULL;
 }
 
 void ipc_build_rtsp_hints(const ipc_device_t *dev, strvec_t *hints)

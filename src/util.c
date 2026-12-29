@@ -2,34 +2,44 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 /* ---------------- Time & Strings ---------------- */
 
 uint64_t ipc_now_ms(void)
 {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t v = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    /* Windows epoch (1601) to Unix epoch (1970) in 100ns intervals */
+    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
+    return (v > EPOCH_DIFF) ? ((v - EPOCH_DIFF) / 10000ULL) : 0ULL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
 }
 
 uint64_t ipc_mono_ms(void)
 {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
 }
 
 void ipc_strlcpy(char *dst, const char *src, size_t dst_size)
@@ -113,8 +123,24 @@ void ipc_format_mac_bytes(const uint8_t mac[6], char out[18])
 void ipc_uuid4(char out[37], bool upper)
 {
     uint8_t b[16];
-    int fd = open("/dev/urandom", O_RDONLY);
     bool ok = false;
+#ifdef _WIN32
+    HMODULE adv = GetModuleHandleA("advapi32.dll");
+    if (!adv) adv = LoadLibraryA("advapi32.dll");
+    if (adv) {
+        typedef BOOLEAN (WINAPI *rtl_gen_random_fn)(PVOID, ULONG);
+        rtl_gen_random_fn fn = (rtl_gen_random_fn)(void *)GetProcAddress(adv, "SystemFunction036");
+        if (fn && fn(b, (ULONG)sizeof(b))) ok = true;
+    }
+    if (!ok) {
+        uint64_t s = ipc_now_ms() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)&b;
+        for (size_t i = 0; i < 16; i++) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            b[i] = (uint8_t)(s >> 56);
+        }
+    }
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
         ssize_t r = read(fd, b, sizeof(b));
         close(fd);
@@ -127,6 +153,7 @@ void ipc_uuid4(char out[37], bool upper)
             b[i] = (uint8_t)(s >> 56);
         }
     }
+#endif
     b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
     b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
     const char *fmt = upper
@@ -281,7 +308,19 @@ bool ipc_is_active_camera_protocol(const char *proto)
 
 bool ipc_is_root(void)
 {
+#ifdef _WIN32
+    BOOL is_admin = FALSE;
+    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+    PSID admin_group = NULL;
+    if (AllocateAndInitializeSid(&nt_auth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admin_group)) {
+        CheckTokenMembership(NULL, admin_group, &is_admin);
+        FreeSid(admin_group);
+    }
+    return is_admin != FALSE;
+#else
     return geteuid() == 0;
+#endif
 }
 
 /* ---------------- Dynamic strbuf ---------------- */
@@ -950,20 +989,30 @@ void ipc_iface_to_json(const ipc_iface_t *iface, strbuf_t *sb)
     sb_append(sb, "}");
 }
 
-/* ---------------- Safe Subprocess Runner (fork+execv, no shell) ---------------- */
+/* ---------------- Safe Subprocess Runner (Linux fork+execv) ---------------- */
 
 const char *ipc_find_ip_bin(void)
 {
+#ifdef _WIN32
+    return NULL;
+#else
     static const char *const paths[] = { "/sbin/ip", "/usr/sbin/ip", "/bin/ip", "/usr/bin/ip", NULL };
     for (int i = 0; paths[i]; i++) {
         if (access(paths[i], X_OK) == 0) return paths[i];
     }
     return NULL;
+#endif
 }
 
 int ipc_run_cmd_argv(const char *bin, char *const argv[], char *out_buf, size_t out_sz,
                      char *err_buf, size_t err_sz, int timeout_ms)
 {
+#ifdef _WIN32
+    (void)bin; (void)argv; (void)timeout_ms;
+    if (out_buf && out_sz > 0) out_buf[0] = '\0';
+    if (err_buf && err_sz > 0) ipc_strlcpy(err_buf, "not used on Windows", err_sz);
+    return 127;
+#else
     if (out_buf && out_sz > 0) out_buf[0] = '\0';
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
     if (!bin) {
@@ -1058,4 +1107,5 @@ int ipc_run_cmd_argv(const char *bin, char *const argv[], char *out_buf, size_t 
     if (err_buf) ipc_trim(err_buf);
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
+#endif
 }

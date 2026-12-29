@@ -2,11 +2,7 @@
 #ifndef IPC_DISCOVERY_C_H
 #define IPC_DISCOVERY_C_H
 
-#include <netinet/in.h>
-#include <pthread.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "compat.h"
 
 #define IPC_VERSION              "1.3.0-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
@@ -20,7 +16,11 @@
 #define DHIP_HEADER_SIZE         32
 #define XIONGMAI_PORT            34569
 
+#ifdef _WIN32
+#define DEFAULT_OUI_PATH         "C:\\ProgramData\\ipc-discovery\\oui-camera.txt"
+#else
 #define DEFAULT_OUI_PATH         "/etc/ipc-discovery/oui-camera.txt"
+#endif
 #define MAX_SOCKET_DRAIN         256
 #define MAX_L3_TARGET_IPS        1024
 #define L3_BATCH_HOSTS           12
@@ -112,16 +112,17 @@ const char *oui_db_lookup(const oui_db_t *db, const char *mac);
 
 /* Network interface info */
 typedef struct {
-    char name[32];
-    char address[46];
-    char netmask[46];
-    char broadcast[46];
-    char mac[18];
+    char     name[64];
+    char     address[46];
+    char     netmask[46];
+    char     broadcast[46];
+    char     mac[18];
+    uint32_t ifindex;
 } ipc_iface_t;
 
 /* Engine configuration */
 typedef struct {
-    char   interface[32];
+    char   interface[64];
     double probe_interval;
     double scan_wait;
     int    retries;
@@ -211,30 +212,35 @@ typedef struct {
 
 /* Socket set */
 typedef struct {
-    int  fd;
-    char name[32];
-    bool is_layer2;
+    ipc_sock_t fd;
+    char       name[32];
+    bool       is_layer2;
 } ipc_sock_entry_t;
 
 typedef struct {
     ipc_sock_entry_t entries[MAX_SOCKETS];
     size_t           count;
-    int              onvif_fd;
-    int              sadp_fd;
-    int              sadp6_fd;
-    int              dvrip_fd;
-    int              dhip_fds[3];
-    int              xiongmai_fd;
-    int              layer2_fd;
+    ipc_sock_t       onvif_fd;
+    ipc_sock_t       sadp_fd;
+    ipc_sock_t       sadp6_fd;
+    ipc_sock_t       dvrip_fd;
+    ipc_sock_t       dhip_fds[3];
+    ipc_sock_t       xiongmai_fd;
+    ipc_sock_t       layer2_fd;
 } ipc_sockset_t;
 
 /* L3 temporary route/IP manager */
 typedef struct {
-    char cidr[32];
-    char dev[32];
-    char gw[46];
-    bool is_addr;
-    bool is_link_route;
+    char     cidr[32];
+    char     dev[64];
+    char     gw[46];
+    bool     is_addr;
+    bool     is_link_route;
+    uint32_t win_nte_ctx;
+    uint32_t win_dest;
+    uint32_t win_mask;
+    uint32_t win_gw;
+    uint32_t win_ifidx;
 } temp_net_change_t;
 
 typedef struct {
@@ -286,14 +292,14 @@ bool   ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
                         ipc_sockset_t *socks, strvec_t *warnings, char *err, size_t err_sz);
 void   ipc_close_sockets(ipc_sockset_t *socks);
 void   ipc_build_probes(ipc_probes_t *p);
-int    ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t port,
+int    ipc_sendto_nb(ipc_sock_t fd, const void *buf, size_t len, const char *ip, uint16_t port,
                      const char *label, strvec_t *warnings);
 uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                         const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings);
 size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
                          ipc_device_t **out_list, size_t max_out, uint64_t now_ms);
-int    ipc_acquire_lock(char *err, size_t err_sz);
-void   ipc_release_lock(int fd);
+ipc_lock_t ipc_acquire_lock(char *err, size_t err_sz);
+void       ipc_release_lock(ipc_lock_t lock);
 
 /* ---------- protocols.c ---------- */
 void   ipc_device_init(ipc_device_t *dev, const char *proto, const char *source_ip, uint64_t now_ms);

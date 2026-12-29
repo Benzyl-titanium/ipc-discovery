@@ -113,6 +113,8 @@ jobs:
             target: mipsel-linux-musleabi
           - arch: riscv64
             target: riscv64-linux-musl
+          - arch: windows-x86_64
+            target: x86_64-windows-gnu
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -122,9 +124,15 @@ jobs:
         with:
           version: 0.14.0
 
-      - name: Build static musl binary for ${{ matrix.arch }}
+      - name: Cross-compile binary for ${{ matrix.arch }}
         run: |
           make clean
-          make CC="zig cc -target ${{ matrix.target }}" STATIC=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -s"
-          file ./ipc-discovery-web
-          ls -lh ./ipc-discovery-web
+          if [ "${{ matrix.arch }}" = "windows-x86_64" ]; then
+            make windows
+            file ./ipc-discovery-web.exe
+            ls -lh ./ipc-discovery-web.exe
+          else
+            make CC="zig cc -target ${{ matrix.target }}" STATIC=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -s"
+            file ./ipc-discovery-web
+            ls -lh ./ipc-discovery-web
+          fi

@@ -3,51 +3,42 @@
 #include "ipc.h"
 #include "static_assets.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #define MAX_HTTP_HEADER     16384
 #define MAX_HTTP_BODY       65536
 #define MAX_ACTIVE_CLIENTS  32
 
 struct ipc_http_server {
-    int            listen_fd;
+    ipc_sock_t     listen_fd;
     ipc_engine_t  *engine;
     char           static_dir[PATH_MAX];
     char           expected_auth[512]; /* "Basic <base64>" if auth enabled */
     bool           access_log;
     bool           readonly_mode;
     bool           disable_temp_route;
-    pthread_mutex_t active_lock;
+    ipc_mutex_t    active_lock;
     int            active_clients;
 };
 
 typedef struct {
     ipc_http_server_t *srv;
-    int                cfd;
+    ipc_sock_t         cfd;
     char               peer_ip[46];
 } client_ctx_t;
 
-static bool write_all(int fd, const void *buf, size_t len)
+static bool write_all(ipc_sock_t fd, const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        ptrdiff_t n = ipc_send_nosig(fd, p + sent, len - sent);
         if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
             return false;
         }
         sent += (size_t)n;
@@ -126,7 +117,7 @@ static bool get_http_header(const char *buf, const char *hdr_end, const char *na
     return false;
 }
 
-static void send_unauthorized(int fd, bool head_only)
+static void send_unauthorized(ipc_sock_t fd, bool head_only)
 {
     const char *body = "{\"ok\":false,\"error\":\"需要身份认证 (HTTP Basic Auth)\"}";
     char hdr[512];
@@ -162,7 +153,7 @@ static bool origin_matches_host(const char *origin, const char *host_hdr)
     return strcasecmp(ohost, host_hdr) == 0;
 }
 
-static void send_response(int fd, int status, const char *ctype, const char *cache_ctrl,
+static void send_response(ipc_sock_t fd, int status, const char *ctype, const char *cache_ctrl,
                           const void *body, size_t body_len, bool head_only)
 {
     char hdr[512];
@@ -180,13 +171,13 @@ static void send_response(int fd, int status, const char *ctype, const char *cac
     if (!head_only && body && body_len > 0) write_all(fd, body, body_len);
 }
 
-static void send_json(int fd, int status, const char *json_str, bool head_only)
+static void send_json(ipc_sock_t fd, int status, const char *json_str, bool head_only)
 {
     const char *s = json_str ? json_str : "{}";
     send_response(fd, status, "application/json; charset=utf-8", "no-store", s, strlen(s), head_only);
 }
 
-static void send_json_error(int fd, int status, const char *msg, bool head_only)
+static void send_json_error(ipc_sock_t fd, int status, const char *msg, bool head_only)
 {
     strbuf_t sb;
     sb_init(&sb);
@@ -213,7 +204,7 @@ static const char *guess_mime(const char *path)
     return "application/octet-stream";
 }
 
-static void serve_static(int fd, const char *static_dir, const char *url_path, bool head_only)
+static void serve_static(ipc_sock_t fd, const char *static_dir, const char *url_path, bool head_only)
 {
     const char *rel = url_path;
     while (*rel == '/') rel++;
@@ -256,6 +247,18 @@ static void serve_static(int fd, const char *static_dir, const char *url_path, b
     }
 
     char resolved[PATH_MAX];
+#ifdef _WIN32
+    if (!_fullpath(resolved, candidate, sizeof(resolved))) {
+        send_json_error(fd, 404, "页面或资源不存在", head_only);
+        return;
+    }
+    size_t dlen = strlen(static_dir);
+    if (strncasecmp(resolved, static_dir, dlen) != 0 ||
+        (resolved[dlen] != '/' && resolved[dlen] != '\\' && resolved[dlen] != '\0')) {
+        send_json_error(fd, 403, "禁止访问该路径", head_only);
+        return;
+    }
+#else
     if (!realpath(candidate, resolved)) {
         send_json_error(fd, 404, "页面或资源不存在", head_only);
         return;
@@ -266,6 +269,7 @@ static void serve_static(int fd, const char *static_dir, const char *url_path, b
         send_json_error(fd, 403, "禁止访问该路径", head_only);
         return;
     }
+#endif
     if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 8 * 1024 * 1024) {
         send_json_error(fd, 404, "页面或资源不存在", head_only);
         return;
@@ -291,13 +295,10 @@ static void serve_static(int fd, const char *static_dir, const char *url_path, b
 
 static void handle_client_request(client_ctx_t *ctx)
 {
-    int fd = ctx->cfd;
+    ipc_sock_t fd = ctx->cfd;
     ipc_http_server_t *srv = ctx->srv;
 
-    struct timeval tv_r = { .tv_sec = 10, .tv_usec = 0 };
-    struct timeval tv_w = { .tv_sec = 20, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_r, sizeof(tv_r));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_w, sizeof(tv_w));
+    ipc_sock_set_timeouts(fd, 10000, 20000);
 
     char *buf = malloc(MAX_HTTP_HEADER + MAX_HTTP_BODY + 1);
     if (!buf) return;
@@ -305,9 +306,9 @@ static void handle_client_request(client_ctx_t *ctx)
     size_t total = 0;
     char *hdr_end = NULL;
     while (total < MAX_HTTP_HEADER) {
-        ssize_t n = recv(fd, buf + total, MAX_HTTP_HEADER - total, 0);
+        ptrdiff_t n = ipc_recv_data(fd, buf + total, MAX_HTTP_HEADER - total);
         if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
             break;
         }
         total += (size_t)n;
@@ -334,7 +335,7 @@ static void handle_client_request(client_ctx_t *ctx)
 
     /* Parse Content-Length */
     long content_len = 0;
-    char *cl_hdr = strcasestr(buf, "\r\nContent-Length:");
+    char *cl_hdr = ipc_strcasestr(buf, "\r\nContent-Length:");
     if (cl_hdr && cl_hdr < hdr_end) {
         content_len = strtol(cl_hdr + 17, NULL, 10);
         if (content_len < 0) content_len = 0;
@@ -347,9 +348,9 @@ static void handle_client_request(client_ctx_t *ctx)
 
     size_t need_total = hdr_bytes + (size_t)content_len;
     while (total < need_total) {
-        ssize_t n = recv(fd, buf + total, need_total - total, 0);
+        ptrdiff_t n = ipc_recv_data(fd, buf + total, need_total - total);
         if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && ipc_sock_is_eintr(ipc_sock_errno())) continue;
             break;
         }
         total += (size_t)n;
@@ -511,12 +512,12 @@ static void *client_thread_fn(void *arg)
 {
     client_ctx_t *ctx = (client_ctx_t *)arg;
     handle_client_request(ctx);
-    close(ctx->cfd);
+    ipc_close_sock(ctx->cfd);
 
     ipc_http_server_t *srv = ctx->srv;
-    pthread_mutex_lock(&srv->active_lock);
+    ipc_mutex_lock(&srv->active_lock);
     srv->active_clients--;
-    pthread_mutex_unlock(&srv->active_lock);
+    ipc_mutex_unlock(&srv->active_lock);
     free(ctx);
     return NULL;
 }
@@ -527,23 +528,31 @@ ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *eng
     const char *host = (opts && opts->host && *opts->host) ? opts->host : "0.0.0.0";
     int port = opts ? opts->port : 8080;
     const char *static_dir = opts ? opts->static_dir : NULL;
+    char ebuf[128];
 
     char resolved_static[PATH_MAX] = "";
     if (static_dir && *static_dir) {
+#ifdef _WIN32
+        if (!_fullpath(resolved_static, static_dir, sizeof(resolved_static))) {
+            if (err) snprintf(err, err_sz, "找不到静态资源目录: %s", static_dir);
+            return NULL;
+        }
+#else
         if (!realpath(static_dir, resolved_static)) {
             if (err) snprintf(err, err_sz, "找不到静态资源目录: %s", static_dir);
             return NULL;
         }
+#endif
     }
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        if (err) snprintf(err, err_sz, "socket(): %s", strerror(errno));
+    ipc_sock_t lfd = (ipc_sock_t)socket(AF_INET, SOCK_STREAM, 0);
+    if (!IPC_SOCK_VALID(lfd)) {
+        if (err) snprintf(err, err_sz, "socket(): %s", ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
         return NULL;
     }
     int one = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    fcntl(lfd, F_SETFD, FD_CLOEXEC);
+    ipc_setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ipc_sock_set_cloexec(lfd);
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -553,24 +562,25 @@ ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *eng
         sa.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
         if (err) snprintf(err, err_sz, "无效的监听地址: %s", host);
-        close(lfd);
+        ipc_close_sock(lfd);
         return NULL;
     }
 
-    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        if (err) snprintf(err, err_sz, "无法绑定 HTTP 端口 %s:%d: %s", host, port, strerror(errno));
-        close(lfd);
+    if (bind((SOCKET_CAST)lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (err) snprintf(err, err_sz, "无法绑定 HTTP 端口 %s:%d: %s", host, port,
+                          ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
+        ipc_close_sock(lfd);
         return NULL;
     }
-    if (listen(lfd, 32) != 0) {
-        if (err) snprintf(err, err_sz, "listen(): %s", strerror(errno));
-        close(lfd);
+    if (listen((SOCKET_CAST)lfd, 32) != 0) {
+        if (err) snprintf(err, err_sz, "listen(): %s", ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
+        ipc_close_sock(lfd);
         return NULL;
     }
-    fcntl(lfd, F_SETFL, O_NONBLOCK);
+    ipc_sock_set_nonblock(lfd);
 
     ipc_http_server_t *srv = calloc(1, sizeof(*srv));
-    if (!srv) { close(lfd); return NULL; }
+    if (!srv) { ipc_close_sock(lfd); return NULL; }
     srv->listen_fd = lfd;
     srv->engine = engine;
     ipc_strlcpy(srv->static_dir, resolved_static, sizeof(srv->static_dir));
@@ -582,17 +592,17 @@ ipc_http_server_t *ipc_http_start(const ipc_http_opts_t *opts, ipc_engine_t *eng
         base64_encode((const uint8_t *)opts->basic_auth, strlen(opts->basic_auth), b64, sizeof(b64));
         snprintf(srv->expected_auth, sizeof(srv->expected_auth), "Basic %s", b64);
     }
-    pthread_mutex_init(&srv->active_lock, NULL);
+    ipc_mutex_init(&srv->active_lock);
     return srv;
 }
 
 void ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag)
 {
     while (!(*stop_flag)) {
-        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
-        int rc = poll(&pfd, 1, 250);
+        ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)srv->listen_fd, .events = POLLIN, .revents = 0 };
+        int rc = ipc_poll(&pfd, 1, 250);
         if (rc < 0) {
-            if (errno == EINTR) continue;
+            if (ipc_sock_is_eintr(ipc_sock_errno())) continue;
             break;
         }
         if (rc == 0) continue;
@@ -600,47 +610,42 @@ void ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag)
         for (;;) {
             struct sockaddr_in peer;
             socklen_t plen = sizeof(peer);
-            int cfd = accept(srv->listen_fd, (struct sockaddr *)&peer, &plen);
-            if (cfd < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            ipc_sock_t cfd = (ipc_sock_t)accept((SOCKET_CAST)srv->listen_fd, (struct sockaddr *)&peer, &plen);
+            if (!IPC_SOCK_VALID(cfd)) {
+                int e = ipc_sock_errno();
+                if (ipc_sock_is_wouldblock(e) || ipc_sock_is_eintr(e)) break;
                 break;
             }
-            fcntl(cfd, F_SETFD, FD_CLOEXEC);
+            ipc_sock_set_cloexec(cfd);
 
-            pthread_mutex_lock(&srv->active_lock);
+            ipc_mutex_lock(&srv->active_lock);
             if (srv->active_clients >= MAX_ACTIVE_CLIENTS) {
-                pthread_mutex_unlock(&srv->active_lock);
-                close(cfd);
+                ipc_mutex_unlock(&srv->active_lock);
+                ipc_close_sock(cfd);
                 continue;
             }
             srv->active_clients++;
-            pthread_mutex_unlock(&srv->active_lock);
+            ipc_mutex_unlock(&srv->active_lock);
 
             client_ctx_t *ctx = calloc(1, sizeof(*ctx));
             if (!ctx) {
-                close(cfd);
-                pthread_mutex_lock(&srv->active_lock);
+                ipc_close_sock(cfd);
+                ipc_mutex_lock(&srv->active_lock);
                 srv->active_clients--;
-                pthread_mutex_unlock(&srv->active_lock);
+                ipc_mutex_unlock(&srv->active_lock);
                 continue;
             }
             ctx->srv = srv;
             ctx->cfd = cfd;
             inet_ntop(AF_INET, &peer.sin_addr, ctx->peer_ip, sizeof(ctx->peer_ip));
 
-            pthread_t tid;
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            pthread_attr_setstacksize(&attr, 256 * 1024);
-            if (pthread_create(&tid, &attr, client_thread_fn, ctx) != 0) {
-                close(cfd);
+            if (!ipc_thread_create(NULL, client_thread_fn, ctx, true)) {
+                ipc_close_sock(cfd);
                 free(ctx);
-                pthread_mutex_lock(&srv->active_lock);
+                ipc_mutex_lock(&srv->active_lock);
                 srv->active_clients--;
-                pthread_mutex_unlock(&srv->active_lock);
+                ipc_mutex_unlock(&srv->active_lock);
             }
-            pthread_attr_destroy(&attr);
         }
     }
 }
@@ -648,19 +653,19 @@ void ipc_http_serve_forever(ipc_http_server_t *srv, volatile int *stop_flag)
 void ipc_http_close(ipc_http_server_t *srv)
 {
     if (!srv) return;
-    if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
+    if (IPC_SOCK_VALID(srv->listen_fd)) { ipc_close_sock(srv->listen_fd); srv->listen_fd = IPC_INVALID_SOCK; }
     if (srv->engine) {
         /* Cancel any in-flight blocking L3 scan so client threads exit promptly */
         ipc_engine_cancel_scan(srv->engine, NULL);
     }
     /* Wait for all in-flight HTTP threads to finish before freeing srv */
     for (int i = 0; i < 220; i++) {
-        pthread_mutex_lock(&srv->active_lock);
+        ipc_mutex_lock(&srv->active_lock);
         int active = srv->active_clients;
-        pthread_mutex_unlock(&srv->active_lock);
+        ipc_mutex_unlock(&srv->active_lock);
         if (active <= 0) break;
-        usleep(50000);
+        ipc_sleep_ms(50);
     }
-    pthread_mutex_destroy(&srv->active_lock);
+    ipc_mutex_destroy(&srv->active_lock);
     free(srv);
 }

@@ -2,18 +2,12 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/if_packet.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <linux/if_packet.h>
+#endif
 
 typedef enum {
     CMD_STATUS = 0,
@@ -41,8 +35,8 @@ typedef struct cmd_node {
     ipc_device_t    *observed_dev;
 
     /* Ref-counted sync reply */
-    pthread_mutex_t  lock;
-    pthread_cond_t   cond;
+    ipc_mutex_t      lock;
+    ipc_cond_t       cond;
     bool             done;
     bool             ok;
     int              refcount;
@@ -56,8 +50,8 @@ static cmd_node_t *cmd_node_new(cmd_type_t type)
     if (!n) return NULL;
     n->type = type;
     n->refcount = 2; /* 1 caller + 1 worker */
-    pthread_mutex_init(&n->lock, NULL);
-    pthread_cond_init(&n->cond, NULL);
+    ipc_mutex_init(&n->lock);
+    ipc_cond_init(&n->cond);
     sv_init(&n->udp_targets);
     sv_init(&n->http_targets);
     sb_init(&n->reply_json);
@@ -67,42 +61,42 @@ static cmd_node_t *cmd_node_new(cmd_type_t type)
 static void cmd_node_unref(cmd_node_t *n)
 {
     if (!n) return;
-    pthread_mutex_lock(&n->lock);
+    ipc_mutex_lock(&n->lock);
     int left = --n->refcount;
-    pthread_mutex_unlock(&n->lock);
+    ipc_mutex_unlock(&n->lock);
     if (left <= 0) {
         sv_free(&n->udp_targets);
         sv_free(&n->http_targets);
         ipc_device_free(n->observed_dev);
         sb_free(&n->reply_json);
-        pthread_cond_destroy(&n->cond);
-        pthread_mutex_destroy(&n->lock);
+        ipc_cond_destroy(&n->cond);
+        ipc_mutex_destroy(&n->lock);
         free(n);
     }
 }
 
 static void cmd_node_reply(cmd_node_t *n, bool ok, const char *json_str)
 {
-    pthread_mutex_lock(&n->lock);
+    ipc_mutex_lock(&n->lock);
     n->ok = ok;
     if (json_str) sb_append(&n->reply_json, json_str);
     n->done = true;
-    pthread_cond_signal(&n->cond);
-    pthread_mutex_unlock(&n->lock);
+    ipc_cond_signal(&n->cond);
+    ipc_mutex_unlock(&n->lock);
     cmd_node_unref(n);
 }
 
 struct ipc_engine {
-    pthread_mutex_t lock;
-    pthread_mutex_t op_lock;
+    ipc_mutex_t     lock;
+    ipc_mutex_t     op_lock;
     ipc_config_t    config;
 
-    pthread_t       worker;
+    ipc_thread_t    worker;
     bool            has_worker;
-    int             wakeup_r;
-    int             wakeup_w;
+    ipc_sock_t      wakeup_r;
+    ipc_sock_t      wakeup_w;
 
-    pthread_mutex_t q_lock;
+    ipc_mutex_t     q_lock;
     cmd_node_t     *q_head;
     cmd_node_t     *q_tail;
 
@@ -120,26 +114,21 @@ struct ipc_engine {
     volatile int    scan_cancel;
 
     /* Startup sync */
-    pthread_mutex_t start_lock;
-    pthread_cond_t  start_cond;
+    ipc_mutex_t     start_lock;
+    ipc_cond_t      start_cond;
     bool            start_ready;
     bool            start_ok;
     char            start_err[256];
 };
 
-static void signal_wakeup(int wfd)
+static void signal_wakeup(ipc_sock_t wfd)
 {
-    if (wfd < 0) return;
-    char b = 1;
-    ssize_t r = write(wfd, &b, 1);
-    (void)r;
+    ipc_wakeup_signal(wfd);
 }
 
-static void drain_wakeup(int rfd)
+static void drain_wakeup(ipc_sock_t rfd)
 {
-    if (rfd < 0) return;
-    char tmp[256];
-    while (read(rfd, tmp, sizeof(tmp)) > 0) {}
+    ipc_wakeup_drain(rfd);
 }
 
 static void service_json_unlocked(const ipc_engine_t *e, strbuf_t *sb)
@@ -151,7 +140,7 @@ static void service_json_unlocked(const ipc_engine_t *e, strbuf_t *sb)
     else sb_append(sb, "null");
     sb_append(sb, ",\"last_error\":");
     sb_json_str(sb, e->last_error);
-    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"linux\",\"npcap_available\":false,\"scan_progress\":{\"active\":%s,\"mode\":",
+    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":false,\"scan_progress\":{\"active\":%s,\"mode\":",
                ipc_is_root() ? "true" : "false",
                e->scanning ? "true" : "false");
     sb_json_str(sb, e->scan_mode);
@@ -167,9 +156,9 @@ static void service_json_unlocked(const ipc_engine_t *e, strbuf_t *sb)
 
 static void get_service_json(ipc_engine_t *e, strbuf_t *sb)
 {
-    pthread_mutex_lock(&e->lock);
+    ipc_mutex_lock(&e->lock);
     service_json_unlocked(e, sb);
-    pthread_mutex_unlock(&e->lock);
+    ipc_mutex_unlock(&e->lock);
 }
 
 static bool apply_config_updates(const ipc_config_t *base, const jval_t *updates,
@@ -280,9 +269,9 @@ typedef struct {
     ipc_device_t  **devices;
     size_t          count;
     bool            done;
-    int             wakeup_w;
-    pthread_mutex_t lock;
-    pthread_t       tid;
+    ipc_sock_t      wakeup_w;
+    ipc_mutex_t     lock;
+    ipc_thread_t    tid;
     bool            started;
 } l3_http_job_t;
 
@@ -297,12 +286,12 @@ static void *l3_http_job_fn(void *arg)
                                       job->cancel_flag, job->done_counter,
                                       found, MAX_L3_TARGET_IPS, 24);
     }
-    pthread_mutex_lock(&job->lock);
+    ipc_mutex_lock(&job->lock);
     job->devices = found;
     job->count = n;
     job->done = true;
-    int wfd = job->wakeup_w;
-    pthread_mutex_unlock(&job->lock);
+    ipc_sock_t wfd = job->wakeup_w;
+    ipc_mutex_unlock(&job->lock);
     signal_wakeup(wfd);
     return NULL;
 }
@@ -313,14 +302,17 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
                          uint8_t *pkt_buf, ipc_cache_t *cache, const strvec_t *self_ips,
                          ipc_stats_t *stats, strvec_t *warnings)
 {
+    (void)iface;
     for (int pkt = 0; pkt < MAX_SOCKET_DRAIN; pkt++) {
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
-        ssize_t n = recvfrom(entry->fd, pkt_buf, 65535, 0, (struct sockaddr *)&ss, &slen);
+        ptrdiff_t n = ipc_recvfrom_data(entry->fd, pkt_buf, 65535, (struct sockaddr *)&ss, &slen);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-            char msg[192];
-            snprintf(msg, sizeof(msg), "receive failed on %s: %s", entry->name, strerror(errno));
+            int e = ipc_sock_errno();
+            if (ipc_sock_is_wouldblock(e) || ipc_sock_is_eintr(e)) break;
+            char ebuf[128], msg[192];
+            snprintf(msg, sizeof(msg), "receive failed on %s: %s", entry->name,
+                     ipc_sock_strerror(e, ebuf, sizeof(ebuf)));
             ipc_warning_once(warnings, msg);
             break;
         }
@@ -328,6 +320,7 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
         pkt_buf[n] = '\0';
 
         uint64_t now_ms = ipc_now_ms();
+#ifndef _WIN32
         if (entry->is_layer2) {
             struct sockaddr_ll *sll = (struct sockaddr_ll *)&ss;
             if (sll->sll_pkttype == PACKET_OUTGOING) continue;
@@ -347,6 +340,7 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
             ipc_cache_observe(cache, dev);
             continue;
         }
+#endif
 
         char src_ip[46] = "";
         if (ss.ss_family == AF_INET) {
@@ -393,8 +387,8 @@ static void absorb_proc_arp(const ipc_iface_t *iface, bool count_as_arp,
 typedef struct {
     ipc_engine_t *eng;
     ipc_config_t  cfg;
-    int           wakeup_r;
-    int           wakeup_w;
+    ipc_sock_t    wakeup_r;
+    ipc_sock_t    wakeup_w;
 } worker_arg_t;
 
 static void *worker_thread_fn(void *arg)
@@ -402,8 +396,8 @@ static void *worker_thread_fn(void *arg)
     worker_arg_t *wa = (worker_arg_t *)arg;
     ipc_engine_t *eng = wa->eng;
     ipc_config_t cfg = wa->cfg;
-    int wakeup_r = wa->wakeup_r;
-    int wakeup_w = wa->wakeup_w;
+    ipc_sock_t wakeup_r = wa->wakeup_r;
+    ipc_sock_t wakeup_w = wa->wakeup_w;
     free(wa);
 
     ipc_iface_t iface;
@@ -412,29 +406,29 @@ static void *worker_thread_fn(void *arg)
     sv_init(&warnings);
     char err[256] = "";
 
-    int lock_fd = ipc_acquire_lock(err, sizeof(err));
+    ipc_lock_t lock_fd = ipc_acquire_lock(err, sizeof(err));
     bool opened = false;
-    if (lock_fd >= 0) {
+    if (lock_fd != IPC_INVALID_LOCK) {
         opened = ipc_open_sockets(&cfg, &iface, &socks, &warnings, err, sizeof(err));
     }
 
-    if (lock_fd < 0 || !opened) {
-        if (lock_fd >= 0) ipc_release_lock(lock_fd);
+    if (lock_fd == IPC_INVALID_LOCK || !opened) {
+        if (lock_fd != IPC_INVALID_LOCK) ipc_release_lock(lock_fd);
         sv_free(&warnings);
-        pthread_mutex_lock(&eng->start_lock);
+        ipc_mutex_lock(&eng->start_lock);
         eng->start_ok = false;
         ipc_strlcpy(eng->start_err, err[0] ? err : "启动发现引擎失败", sizeof(eng->start_err));
         eng->start_ready = true;
-        pthread_cond_signal(&eng->start_cond);
-        pthread_mutex_unlock(&eng->start_lock);
+        ipc_cond_signal(&eng->start_cond);
+        ipc_mutex_unlock(&eng->start_lock);
         return NULL;
     }
 
-    pthread_mutex_lock(&eng->start_lock);
+    ipc_mutex_lock(&eng->start_lock);
     eng->start_ok = true;
     eng->start_ready = true;
-    pthread_cond_signal(&eng->start_cond);
-    pthread_mutex_unlock(&eng->start_lock);
+    ipc_cond_signal(&eng->start_cond);
+    ipc_mutex_unlock(&eng->start_lock);
 
     uint8_t *pkt_buf = malloc(65536);
     if (!pkt_buf) {
@@ -499,13 +493,13 @@ static void *worker_thread_fn(void *arg)
             }
             bool http_done = true;
             if (l3_http_job) {
-                pthread_mutex_lock(&l3_http_job->lock);
+                ipc_mutex_lock(&l3_http_job->lock);
                 http_done = l3_http_job->done;
-                pthread_mutex_unlock(&l3_http_job->lock);
+                ipc_mutex_unlock(&l3_http_job->lock);
             }
             if ((cancelled || (now >= scan_deadline && (!is_l3_scan || l3_index >= l3_targets.count))) && http_done) {
                 if (l3_http_job) {
-                    if (l3_http_job->started) pthread_join(l3_http_job->tid, NULL);
+                    if (l3_http_job->started) ipc_thread_join(l3_http_job->tid);
                     for (size_t i = 0; i < l3_http_job->count; i++) {
                         ipc_device_t *hd = l3_http_job->devices[i];
                         if (!hd) continue;
@@ -518,12 +512,12 @@ static void *worker_thread_fn(void *arg)
                     free(l3_http_job->devices);
                     sv_free(&l3_http_job->targets);
                     sv_free(&l3_http_job->skip_ips);
-                    pthread_mutex_destroy(&l3_http_job->lock);
+                    ipc_mutex_destroy(&l3_http_job->lock);
                     free(l3_http_job);
                     l3_http_job = NULL;
                 }
 
-                absorb_proc_arp(&iface, socks.layer2_fd < 0, &l3_self_ips, &cache, &stats);
+                absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), &l3_self_ips, &cache, &stats);
 
                 strvec_t applied_routes;
                 sv_init(&applied_routes);
@@ -534,7 +528,7 @@ static void *worker_thread_fn(void *arg)
                     l3_route_mgr = NULL;
                 }
 
-                pthread_mutex_lock(&eng->lock);
+                ipc_mutex_lock(&eng->lock);
                 eng->scanning = false;
                 eng->scan_mode[0] = '\0';
                 eng->scan_subnet[0] = '\0';
@@ -544,7 +538,7 @@ static void *worker_thread_fn(void *arg)
                 strbuf_t svc_sb;
                 sb_init(&svc_sb);
                 service_json_unlocked(eng, &svc_sb);
-                pthread_mutex_unlock(&eng->lock);
+                ipc_mutex_unlock(&eng->lock);
 
                 strbuf_t res_sb;
                 sb_init(&res_sb);
@@ -578,7 +572,7 @@ static void *worker_thread_fn(void *arg)
             ipc_probes_t p;
             ipc_build_probes(&p);
             stats.probes_sent += ipc_send_round(&socks, &p, &iface, &cfg, &warnings);
-            if (socks.layer2_fd < 0) {
+            if (!IPC_SOCK_VALID(socks.layer2_fd)) {
                 absorb_proc_arp(&iface, true, NULL, &cache, &stats);
             }
             next_periodic = now + (uint64_t)(cfg.probe_interval * 1000.0);
@@ -594,25 +588,25 @@ static void *worker_thread_fn(void *arg)
             wake_at = next_periodic;
         }
 
-        struct pollfd pfds[MAX_SOCKETS + 1];
-        nfds_t nfds = 0;
+        ipc_pollfd_t pfds[MAX_SOCKETS + 1];
+        ipc_nfds_t nfds = 0;
         for (size_t i = 0; i < socks.count; i++) {
-            pfds[nfds].fd = socks.entries[i].fd;
+            pfds[nfds].fd = (SOCKET_CAST)socks.entries[i].fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
         }
-        nfds_t wake_idx = nfds;
-        pfds[nfds].fd = wakeup_r;
+        ipc_nfds_t wake_idx = nfds;
+        pfds[nfds].fd = (SOCKET_CAST)wakeup_r;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
 
         uint64_t cur = ipc_mono_ms();
         int timeout_ms = (wake_at > cur) ? (int)(wake_at - cur) : 0;
-        int rc = poll(pfds, nfds, timeout_ms);
+        int rc = ipc_poll(pfds, nfds, timeout_ms);
         if (rc < 0) {
-            if (errno == EINTR) continue;
+            if (ipc_sock_is_eintr(ipc_sock_errno())) continue;
             break;
         }
         if (rc == 0) continue;
@@ -621,13 +615,13 @@ static void *worker_thread_fn(void *arg)
         if (pfds[wake_idx].revents & POLLIN) {
             drain_wakeup(wakeup_r);
             for (;;) {
-                pthread_mutex_lock(&eng->q_lock);
+                ipc_mutex_lock(&eng->q_lock);
                 cmd_node_t *cmd = eng->q_head;
                 if (cmd) {
                     eng->q_head = cmd->next;
                     if (!eng->q_head) eng->q_tail = NULL;
                 }
-                pthread_mutex_unlock(&eng->q_lock);
+                ipc_mutex_unlock(&eng->q_lock);
                 if (!cmd) break;
 
                 if (cmd->type == CMD_STOP) {
@@ -687,14 +681,14 @@ static void *worker_thread_fn(void *arg)
                         continue;
                     }
                     if (!scan_active) {
-                        pthread_mutex_lock(&eng->lock);
+                        ipc_mutex_lock(&eng->lock);
                         eng->scanning = true;
                         ipc_strlcpy(eng->scan_mode, "l2", sizeof(eng->scan_mode));
                         eng->scan_subnet[0] = '\0';
                         eng->scan_total = 0;
                         eng->scan_completed = 0;
                         eng->scan_cancel = 0;
-                        pthread_mutex_unlock(&eng->lock);
+                        ipc_mutex_unlock(&eng->lock);
                         scan_active = true;
                         is_l3_scan = false;
                         scan_started_mono = ipc_mono_ms();
@@ -715,14 +709,14 @@ static void *worker_thread_fn(void *arg)
                         sb_free(&svc_sb); sb_free(&esb);
                         continue;
                     }
-                    pthread_mutex_lock(&eng->lock);
+                    ipc_mutex_lock(&eng->lock);
                     eng->scanning = true;
                     ipc_strlcpy(eng->scan_mode, "l3", sizeof(eng->scan_mode));
                     ipc_strlcpy(eng->scan_subnet, cmd->subnet, sizeof(eng->scan_subnet));
                     eng->scan_total = cmd->http_targets.count;
                     eng->scan_completed = 0;
                     eng->scan_cancel = 0;
-                    pthread_mutex_unlock(&eng->lock);
+                    ipc_mutex_unlock(&eng->lock);
 
                     sv_free(&l3_self_ips);
                     if (cmd->temp_route && cmd->subnet[0]) {
@@ -734,9 +728,9 @@ static void *worker_thread_fn(void *arg)
                                 temp_route_free(l3_route_mgr);
                                 free(l3_route_mgr);
                                 l3_route_mgr = NULL;
-                                pthread_mutex_lock(&eng->lock);
+                                ipc_mutex_lock(&eng->lock);
                                 eng->scanning = false;
-                                pthread_mutex_unlock(&eng->lock);
+                                ipc_mutex_unlock(&eng->lock);
                                 strbuf_t svc_sb, esb;
                                 sb_init(&svc_sb); sb_init(&esb);
                                 get_service_json(eng, &svc_sb);
@@ -777,16 +771,12 @@ static void *worker_thread_fn(void *arg)
                         l3_http_job->cancel_flag = &eng->scan_cancel;
                         l3_http_job->done_counter = &eng->scan_completed;
                         l3_http_job->wakeup_w = wakeup_w;
-                        pthread_mutex_init(&l3_http_job->lock, NULL);
-                        pthread_attr_t hattr;
-                        pthread_attr_init(&hattr);
-                        pthread_attr_setstacksize(&hattr, 256 * 1024);
-                        if (pthread_create(&l3_http_job->tid, &hattr, l3_http_job_fn, l3_http_job) == 0) {
+                        ipc_mutex_init(&l3_http_job->lock);
+                        if (ipc_thread_create(&l3_http_job->tid, l3_http_job_fn, l3_http_job, false)) {
                             l3_http_job->started = true;
                         } else {
                             l3_http_job->done = true;
                         }
-                        pthread_attr_destroy(&hattr);
                     }
                 }
             }
@@ -804,12 +794,12 @@ static void *worker_thread_fn(void *arg)
 
     /* Clean teardown */
     if (l3_http_job) {
-        if (l3_http_job->started) pthread_join(l3_http_job->tid, NULL);
+        if (l3_http_job->started) ipc_thread_join(l3_http_job->tid);
         for (size_t i = 0; i < l3_http_job->count; i++) ipc_device_free(l3_http_job->devices[i]);
         free(l3_http_job->devices);
         sv_free(&l3_http_job->targets);
         sv_free(&l3_http_job->skip_ips);
-        pthread_mutex_destroy(&l3_http_job->lock);
+        ipc_mutex_destroy(&l3_http_job->lock);
         free(l3_http_job);
     }
     if (l3_route_mgr) {
@@ -823,19 +813,19 @@ static void *worker_thread_fn(void *arg)
         sb_free(&esb);
     }
     /* Flush remaining queued commands */
-    pthread_mutex_lock(&eng->q_lock);
+    ipc_mutex_lock(&eng->q_lock);
     while (eng->q_head) {
         cmd_node_t *c = eng->q_head;
         eng->q_head = c->next;
-        pthread_mutex_unlock(&eng->q_lock);
+        ipc_mutex_unlock(&eng->q_lock);
         strbuf_t esb; sb_init(&esb);
         ipc_error_json("发现引擎正在停止", NULL, &esb);
         cmd_node_reply(c, false, esb.data);
         sb_free(&esb);
-        pthread_mutex_lock(&eng->q_lock);
+        ipc_mutex_lock(&eng->q_lock);
     }
     eng->q_tail = NULL;
-    pthread_mutex_unlock(&eng->q_lock);
+    ipc_mutex_unlock(&eng->q_lock);
 
     sv_free(&l3_targets);
     sv_free(&l3_self_ips);
@@ -845,10 +835,10 @@ static void *worker_thread_fn(void *arg)
     sv_free(&warnings);
     free(pkt_buf);
 
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     eng->scanning = false;
     if (!stop_flag) eng->running = false;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
     return NULL;
 }
 
@@ -858,14 +848,14 @@ ipc_engine_t *ipc_engine_create(const ipc_config_t *initial_cfg)
 {
     ipc_engine_t *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
-    pthread_mutex_init(&e->lock, NULL);
-    pthread_mutex_init(&e->op_lock, NULL);
-    pthread_mutex_init(&e->q_lock, NULL);
-    pthread_mutex_init(&e->start_lock, NULL);
-    pthread_cond_init(&e->start_cond, NULL);
+    ipc_mutex_init(&e->lock);
+    ipc_mutex_init(&e->op_lock);
+    ipc_mutex_init(&e->q_lock);
+    ipc_mutex_init(&e->start_lock);
+    ipc_cond_init(&e->start_cond);
     e->config = *initial_cfg;
-    e->wakeup_r = -1;
-    e->wakeup_w = -1;
+    e->wakeup_r = IPC_INVALID_SOCK;
+    e->wakeup_w = IPC_INVALID_SOCK;
     return e;
 }
 
@@ -874,59 +864,57 @@ static void stop_worker_locked(ipc_engine_t *e);
 void ipc_engine_destroy(ipc_engine_t *e)
 {
     if (!e) return;
-    pthread_mutex_lock(&e->op_lock);
+    ipc_mutex_lock(&e->op_lock);
     stop_worker_locked(e);
-    pthread_mutex_unlock(&e->op_lock);
-    pthread_cond_destroy(&e->start_cond);
-    pthread_mutex_destroy(&e->start_lock);
-    pthread_mutex_destroy(&e->q_lock);
-    pthread_mutex_destroy(&e->op_lock);
-    pthread_mutex_destroy(&e->lock);
+    ipc_mutex_unlock(&e->op_lock);
+    ipc_cond_destroy(&e->start_cond);
+    ipc_mutex_destroy(&e->start_lock);
+    ipc_mutex_destroy(&e->q_lock);
+    ipc_mutex_destroy(&e->op_lock);
+    ipc_mutex_destroy(&e->lock);
     free(e);
 }
 
 static bool send_cmd_wait(ipc_engine_t *e, cmd_node_t *cmd, int timeout_sec, strbuf_t *out_sb)
 {
-    pthread_mutex_lock(&e->lock);
-    if (!e->running || !e->has_worker || e->wakeup_w < 0) {
+    ipc_mutex_lock(&e->lock);
+    if (!e->running || !e->has_worker || !IPC_SOCK_VALID(e->wakeup_w)) {
         strbuf_t svc_sb;
         sb_init(&svc_sb);
         service_json_unlocked(e, &svc_sb);
         const char *msg = e->last_error[0] ? e->last_error : "发现引擎已停止";
         ipc_error_json(msg, svc_sb.data, out_sb);
         sb_free(&svc_sb);
-        pthread_mutex_unlock(&e->lock);
+        ipc_mutex_unlock(&e->lock);
         cmd_node_unref(cmd);
         cmd_node_unref(cmd);
         return false;
     }
-    int wfd = e->wakeup_w;
-    pthread_mutex_unlock(&e->lock);
+    ipc_sock_t wfd = e->wakeup_w;
+    ipc_mutex_unlock(&e->lock);
 
-    pthread_mutex_lock(&e->q_lock);
+    ipc_mutex_lock(&e->q_lock);
     if (e->q_tail) { e->q_tail->next = cmd; e->q_tail = cmd; }
     else { e->q_head = e->q_tail = cmd; }
-    pthread_mutex_unlock(&e->q_lock);
+    ipc_mutex_unlock(&e->q_lock);
 
     signal_wakeup(wfd);
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_sec;
-
+    uint64_t deadline = ipc_mono_ms() + (uint64_t)(timeout_sec > 0 ? timeout_sec : 5) * 1000ULL;
     bool got_reply = false;
     bool ok = false;
-    pthread_mutex_lock(&cmd->lock);
+    ipc_mutex_lock(&cmd->lock);
     while (!cmd->done) {
-        int rc = pthread_cond_timedwait(&cmd->cond, &cmd->lock, &ts);
-        if (rc == ETIMEDOUT) break;
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) break;
+        if (!ipc_cond_timedwait_ms(&cmd->cond, &cmd->lock, (unsigned int)(deadline - now))) break;
     }
     if (cmd->done) {
         got_reply = true;
         ok = cmd->ok;
         if (cmd->reply_json.data) sb_append_n(out_sb, cmd->reply_json.data, cmd->reply_json.len);
     }
-    pthread_mutex_unlock(&cmd->lock);
+    ipc_mutex_unlock(&cmd->lock);
     cmd_node_unref(cmd);
 
     if (!got_reply) {
@@ -941,73 +929,65 @@ static bool send_cmd_wait(ipc_engine_t *e, cmd_node_t *cmd, int timeout_sec, str
 
 static void close_wakeup_pipes(ipc_engine_t *e)
 {
-    if (e->wakeup_r >= 0) { close(e->wakeup_r); e->wakeup_r = -1; }
-    if (e->wakeup_w >= 0) { close(e->wakeup_w); e->wakeup_w = -1; }
+    ipc_wakeup_close(&e->wakeup_r, &e->wakeup_w);
 }
 
 static bool start_worker_locked(ipc_engine_t *e, strbuf_t *out_sb)
 {
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        pthread_mutex_lock(&e->lock);
-        ipc_strlcpy(e->last_error, "创建唤醒管道失败", sizeof(e->last_error));
+    ipc_sock_t wr = IPC_INVALID_SOCK, ww = IPC_INVALID_SOCK;
+    if (!ipc_wakeup_open(&wr, &ww)) {
+        ipc_mutex_lock(&e->lock);
+        ipc_strlcpy(e->last_error, "创建唤醒通道失败", sizeof(e->last_error));
         strbuf_t svc; sb_init(&svc);
         service_json_unlocked(e, &svc);
-        sb_append(out_sb, "{\"ok\":false,\"error\":\"创建唤醒管道失败\",\"service\":");
+        sb_append(out_sb, "{\"ok\":false,\"error\":\"创建唤醒通道失败\",\"service\":");
         sb_append(out_sb, svc.data);
         sb_append(out_sb, "}");
         sb_free(&svc);
-        pthread_mutex_unlock(&e->lock);
+        ipc_mutex_unlock(&e->lock);
         return false;
     }
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK); fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-    fcntl(pfd[1], F_SETFL, O_NONBLOCK); fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 
     worker_arg_t *wa = calloc(1, sizeof(*wa));
-    if (!wa) { close(pfd[0]); close(pfd[1]); return false; }
+    if (!wa) { ipc_wakeup_close(&wr, &ww); return false; }
 
-    pthread_mutex_lock(&e->lock);
+    ipc_mutex_lock(&e->lock);
     wa->eng = e;
     wa->cfg = e->config;
-    wa->wakeup_r = pfd[0];
-    wa->wakeup_w = pfd[1];
-    e->wakeup_r = pfd[0];
-    e->wakeup_w = pfd[1];
+    wa->wakeup_r = wr;
+    wa->wakeup_w = ww;
+    e->wakeup_r = wr;
+    e->wakeup_w = ww;
     e->last_error[0] = '\0';
-    pthread_mutex_unlock(&e->lock);
+    ipc_mutex_unlock(&e->lock);
 
-    pthread_mutex_lock(&e->start_lock);
+    ipc_mutex_lock(&e->start_lock);
     e->start_ready = false;
     e->start_ok = false;
     e->start_err[0] = '\0';
-    pthread_mutex_unlock(&e->start_lock);
+    ipc_mutex_unlock(&e->start_lock);
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
-    int rc = pthread_create(&e->worker, &attr, worker_thread_fn, wa);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
+    if (!ipc_thread_create(&e->worker, worker_thread_fn, wa, false)) {
         free(wa);
         close_wakeup_pipes(e);
         return false;
     }
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 10;
-    pthread_mutex_lock(&e->start_lock);
+    uint64_t deadline = ipc_mono_ms() + 10000ULL;
+    ipc_mutex_lock(&e->start_lock);
     while (!e->start_ready) {
-        if (pthread_cond_timedwait(&e->start_cond, &e->start_lock, &ts) == ETIMEDOUT) break;
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) break;
+        if (!ipc_cond_timedwait_ms(&e->start_cond, &e->start_lock, (unsigned int)(deadline - now))) break;
     }
     bool ok = e->start_ready && e->start_ok;
     char serr[256];
     ipc_strlcpy(serr, e->start_err, sizeof(serr));
-    pthread_mutex_unlock(&e->start_lock);
+    ipc_mutex_unlock(&e->start_lock);
 
     if (!ok) {
-        pthread_join(e->worker, NULL);
-        pthread_mutex_lock(&e->lock);
+        ipc_thread_join(e->worker);
+        ipc_mutex_lock(&e->lock);
         e->running = false;
         e->scanning = false;
         e->has_worker = false;
@@ -1022,11 +1002,11 @@ static bool start_worker_locked(ipc_engine_t *e, strbuf_t *out_sb)
         sb_append(out_sb, svc.data);
         sb_append(out_sb, "}");
         sb_free(&svc);
-        pthread_mutex_unlock(&e->lock);
+        ipc_mutex_unlock(&e->lock);
         return false;
     }
 
-    pthread_mutex_lock(&e->lock);
+    ipc_mutex_lock(&e->lock);
     e->running = true;
     e->has_worker = true;
     e->started_at_ms = ipc_now_ms();
@@ -1036,35 +1016,35 @@ static bool start_worker_locked(ipc_engine_t *e, strbuf_t *out_sb)
     sb_append(out_sb, svc.data);
     sb_append(out_sb, "}");
     sb_free(&svc);
-    pthread_mutex_unlock(&e->lock);
+    ipc_mutex_unlock(&e->lock);
     return true;
 }
 
 static void stop_worker_locked(ipc_engine_t *e)
 {
     e->scan_cancel = 1;
-    pthread_mutex_lock(&e->lock);
+    ipc_mutex_lock(&e->lock);
     bool has = e->has_worker;
-    int wfd = e->wakeup_w;
-    pthread_mutex_unlock(&e->lock);
+    ipc_sock_t wfd = e->wakeup_w;
+    ipc_mutex_unlock(&e->lock);
 
-    if (has && wfd >= 0) {
+    if (has && IPC_SOCK_VALID(wfd)) {
         cmd_node_t *stop_cmd = cmd_node_new(CMD_STOP);
         if (stop_cmd) {
             strbuf_t dummy; sb_init(&dummy);
             send_cmd_wait(e, stop_cmd, 5, &dummy);
             sb_free(&dummy);
         }
-        pthread_join(e->worker, NULL);
+        ipc_thread_join(e->worker);
     }
 
-    pthread_mutex_lock(&e->lock);
+    ipc_mutex_lock(&e->lock);
     e->running = false;
     e->scanning = false;
     e->has_worker = false;
     e->started_at_ms = 0;
     close_wakeup_pipes(e);
-    pthread_mutex_unlock(&e->lock);
+    ipc_mutex_unlock(&e->lock);
 }
 
 void ipc_engine_list_interfaces_json(ipc_engine_t *eng, strbuf_t *sb)
@@ -1075,9 +1055,9 @@ void ipc_engine_list_interfaces_json(ipc_engine_t *eng, strbuf_t *sb)
     bool has_def = ipc_select_interface(NULL, &def, NULL, 0);
 
     char cfg_if[32];
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     ipc_strlcpy(cfg_if, eng->config.interface, sizeof(cfg_if));
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     sb_append(sb, "{\"ok\":true,\"interfaces\":[");
     for (size_t i = 0; i < n; i++) {
@@ -1088,19 +1068,19 @@ void ipc_engine_list_interfaces_json(ipc_engine_t *eng, strbuf_t *sb)
     sb_json_str(sb, has_def ? def.name : (n > 0 ? list[0].name : ""));
     sb_append(sb, ",\"configured_interface\":");
     sb_json_str(sb, cfg_if);
-    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"linux\",\"npcap_available\":false}",
+    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":false}",
                ipc_is_root() ? "true" : "false");
 }
 
 void ipc_engine_get_config_json(ipc_engine_t *eng, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     sb_append(sb, "{\"ok\":true,\"config\":");
     ipc_config_to_json(&eng->config, sb);
     sb_append(sb, ",\"service\":");
     service_json_unlocked(eng, sb);
     sb_append(sb, "}");
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 }
 
 void ipc_engine_health_json(ipc_engine_t *eng, strbuf_t *sb)
@@ -1117,16 +1097,16 @@ void ipc_engine_health_json(ipc_engine_t *eng, strbuf_t *sb)
 
 bool ipc_engine_start(ipc_engine_t *eng, const jval_t *updates, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->op_lock);
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->op_lock);
+    ipc_mutex_lock(&eng->lock);
     eng->user_stopped = false;
     ipc_config_t ncfg = eng->config;
     bool has_updates = (updates && updates->type == J_OBJECT && updates->u.obj.count > 0);
     if (has_updates) {
         char err[256] = "";
         if (!apply_config_updates(&eng->config, updates, &ncfg, err, sizeof(err))) {
-            pthread_mutex_unlock(&eng->lock);
-            pthread_mutex_unlock(&eng->op_lock);
+            ipc_mutex_unlock(&eng->lock);
+            ipc_mutex_unlock(&eng->op_lock);
             sb_append(sb, "{\"ok\":false,\"error\":");
             sb_json_str(sb, err);
             sb_append(sb, "}");
@@ -1139,46 +1119,46 @@ bool ipc_engine_start(ipc_engine_t *eng, const jval_t *updates, strbuf_t *sb)
         sb_append(sb, "{\"ok\":true,\"service\":");
         service_json_unlocked(eng, sb);
         sb_append(sb, "}");
-        pthread_mutex_unlock(&eng->lock);
-        pthread_mutex_unlock(&eng->op_lock);
+        ipc_mutex_unlock(&eng->lock);
+        ipc_mutex_unlock(&eng->op_lock);
         return true;
     }
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     if (running) stop_worker_locked(eng);
     bool ok = start_worker_locked(eng, sb);
-    pthread_mutex_unlock(&eng->op_lock);
+    ipc_mutex_unlock(&eng->op_lock);
     return ok;
 }
 
 bool ipc_engine_stop(ipc_engine_t *eng, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->op_lock);
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->op_lock);
+    ipc_mutex_lock(&eng->lock);
     eng->user_stopped = true;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     stop_worker_locked(eng);
 
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     sb_append(sb, "{\"ok\":true,\"service\":");
     service_json_unlocked(eng, sb);
     sb_append(sb, "}");
-    pthread_mutex_unlock(&eng->lock);
-    pthread_mutex_unlock(&eng->op_lock);
+    ipc_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->op_lock);
     return true;
 }
 
 bool ipc_engine_update_config(ipc_engine_t *eng, const jval_t *updates,
                               bool auto_start, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->op_lock);
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->op_lock);
+    ipc_mutex_lock(&eng->lock);
     ipc_config_t ncfg;
     char err[256] = "";
     if (!apply_config_updates(&eng->config, updates, &ncfg, err, sizeof(err))) {
-        pthread_mutex_unlock(&eng->lock);
-        pthread_mutex_unlock(&eng->op_lock);
+        ipc_mutex_unlock(&eng->lock);
+        ipc_mutex_unlock(&eng->op_lock);
         sb_append(sb, "{\"ok\":false,\"error\":");
         sb_json_str(sb, err);
         sb_append(sb, "}");
@@ -1187,31 +1167,31 @@ bool ipc_engine_update_config(ipc_engine_t *eng, const jval_t *updates,
     bool was_running = eng->running && eng->has_worker;
     bool should_start = was_running || auto_start || !eng->user_stopped;
     if (auto_start) eng->user_stopped = false;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     if (was_running) stop_worker_locked(eng);
 
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     eng->config = ncfg;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     bool ok = true;
     if (should_start) {
         ok = start_worker_locked(eng, sb);
     } else {
-        pthread_mutex_lock(&eng->lock);
+        ipc_mutex_lock(&eng->lock);
         sb_append(sb, "{\"ok\":true,\"service\":");
         service_json_unlocked(eng, sb);
         sb_append(sb, "}");
-        pthread_mutex_unlock(&eng->lock);
+        ipc_mutex_unlock(&eng->lock);
     }
-    pthread_mutex_unlock(&eng->op_lock);
+    ipc_mutex_unlock(&eng->op_lock);
     return ok;
 }
 
 void ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     bool running = eng->running && eng->has_worker;
     if (!running) {
         sb_append(sb, "{\"ok\":true,\"version\":");
@@ -1223,10 +1203,10 @@ void ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb)
                   "\"online_count\":0,\"recent_count\":0,\"camera_count\":0,"
                   "\"candidate_count\":0,\"oui_match_count\":0,\"cache_size\":0,"
                   "\"probes_sent\":0,\"datagrams_received\":0,\"arp_packets\":0,\"dhcp_packets\":0}");
-        pthread_mutex_unlock(&eng->lock);
+        ipc_mutex_unlock(&eng->lock);
         return;
     }
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     cmd_node_t *cmd = cmd_node_new(CMD_STATUS);
     if (!cmd) { ipc_error_json("内存不足", NULL, sb); return; }
@@ -1235,9 +1215,9 @@ void ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb)
 
 bool ipc_engine_scan(ipc_engine_t *eng, strbuf_t *sb)
 {
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     double sw = eng->config.scan_wait;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
     int timeout = (int)(sw + 12.0);
     if (timeout < 15) timeout = 15;
     cmd_node_t *cmd = cmd_node_new(CMD_SCAN);
@@ -1289,9 +1269,9 @@ bool ipc_engine_l3_scan(ipc_engine_t *eng, const char *subnet,
     sv_free(&bcasts);
     sv_free(&http_targets);
 
-    pthread_mutex_lock(&eng->lock);
+    ipc_mutex_lock(&eng->lock);
     double sw = eng->config.scan_wait;
-    pthread_mutex_unlock(&eng->lock);
+    ipc_mutex_unlock(&eng->lock);
 
     size_t batches = (cmd->udp_targets.count + L3_BATCH_HOSTS - 1) / L3_BATCH_HOSTS;
     if (batches < 1) batches = 1;
@@ -1394,8 +1374,8 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         sv_free(&bcasts);
     }
 
-    int lock_fd = ipc_acquire_lock(err, sizeof(err));
-    if (lock_fd < 0) {
+    ipc_lock_t lock_fd = ipc_acquire_lock(err, sizeof(err));
+    if (lock_fd == IPC_INVALID_LOCK) {
         sv_free(&http_targets); sv_free(&l3_targets);
         fprintf(stderr, "error: %s\n", err);
         return 1;
@@ -1470,14 +1450,14 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         if (rounds_left > 0 && next_send < wake) wake = next_send;
         if (l3_idx < l3_targets.count && l3_next < wake) wake = l3_next;
 
-        struct pollfd pfds[MAX_SOCKETS];
+        ipc_pollfd_t pfds[MAX_SOCKETS];
         for (size_t i = 0; i < socks.count; i++) {
-            pfds[i].fd = socks.entries[i].fd;
+            pfds[i].fd = (SOCKET_CAST)socks.entries[i].fd;
             pfds[i].events = POLLIN;
             pfds[i].revents = 0;
         }
         int rem = (wake > now) ? (int)(wake - now) : 0;
-        if (poll(pfds, (nfds_t)socks.count, rem) > 0) {
+        if (ipc_poll(pfds, (ipc_nfds_t)socks.count, rem) > 0) {
             for (size_t i = 0; i < socks.count; i++) {
                 if (pfds[i].revents & POLLIN) {
                     drain_socket(&socks.entries[i], &iface, pkt_buf, &cache, self_ips, &stats, &warnings);
@@ -1512,7 +1492,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         sv_free(&skip);
     }
 
-    absorb_proc_arp(&iface, socks.layer2_fd < 0, self_ips, &cache, &stats);
+    absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), self_ips, &cache, &stats);
 
     strvec_t applied;
     sv_init(&applied);

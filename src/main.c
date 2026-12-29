@@ -3,21 +3,31 @@
 #include "ipc.h"
 
 #include <getopt.h>
-#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 static volatile int g_stop_flag = 0;
 
+#ifdef _WIN32
+static BOOL WINAPI win_ctrl_handler(DWORD type)
+{
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT ||
+        type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+        g_stop_flag = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
 static void on_signal(int sig)
 {
     (void)sig;
     g_stop_flag = 1;
 }
+#endif
 
 static const char *env_str(const char *name, const char *def)
 {
@@ -67,6 +77,7 @@ static void print_usage(const char *prog)
         "  --readonly                只读模式：禁止通过 Web API 修改配置或触发扫描 (环境变量 IPC_READONLY)\n"
         "  --disable-temp-route      禁止通过 Web API 创建临时内核路由/辅助 IP (环境变量 IPC_DISABLE_TEMP_ROUTE)\n"
         "  --no-autostart            启动 Web 服务时不自动开启后台扫描引擎\n"
+        "  --open-browser            启动 Web 服务后自动打开默认浏览器 (Windows)\n"
         "  --access-log              打印 HTTP 访问日志\n\n"
         "Discovery Options:\n"
         "  -i, --interface IFACE     指定扫描网卡，例如 br-lan / eth0 (默认自动选择)\n"
@@ -112,6 +123,7 @@ enum {
     OPT_NO_XIONGMAI,
     OPT_NO_DIRECTED_BCAST,
     OPT_NO_AUTOSTART,
+    OPT_OPEN_BROWSER,
     OPT_STATIC_DIR,
     OPT_AUTH,
     OPT_READONLY,
@@ -128,8 +140,18 @@ enum {
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#else
     signal(SIGPIPE, SIG_IGN);
+#endif
+    if (!ipc_net_init()) {
+        fprintf(stderr, "error: 网络子系统初始化失败\n");
+        return 1;
+    }
     atexit(temp_route_cleanup_all_active);
+    atexit(ipc_net_cleanup);
 
     ipc_config_t cfg;
     ipc_config_defaults(&cfg);
@@ -157,6 +179,7 @@ int main(int argc, char **argv)
     size_t n_l3_ports = 0;
     double timeout_sec = 4.0;
     bool no_autostart = false;
+    bool open_browser = false;
     bool access_log = false;
     bool list_ifaces = false;
     bool oneshot = false;
@@ -164,10 +187,13 @@ int main(int argc, char **argv)
     bool json_out = false;
     bool pretty = false;
 
-    /* If invoked via symlink named "ipc-discovery", default to oneshot CLI mode */
-    const char *prog_base = strrchr(argv[0], '/');
-    prog_base = prog_base ? prog_base + 1 : argv[0];
-    if (!strcmp(prog_base, "ipc-discovery")) oneshot = true;
+    /* If invoked via symlink/binary named "ipc-discovery", default to oneshot CLI mode */
+    const char *slash = strrchr(argv[0], '/');
+    const char *bslash = strrchr(argv[0], '\\');
+    const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+    const char *prog_base = sep ? sep + 1 : argv[0];
+    if (!strcasecmp(prog_base, "ipc-discovery") || !strcasecmp(prog_base, "ipc-discovery.exe"))
+        oneshot = true;
 
     static const struct option long_opts[] = {
         { "host",                  required_argument, NULL, OPT_HOST },
@@ -187,6 +213,7 @@ int main(int argc, char **argv)
         { "no-xiongmai",           no_argument,       NULL, OPT_NO_XIONGMAI },
         { "no-directed-broadcast", no_argument,       NULL, OPT_NO_DIRECTED_BCAST },
         { "no-autostart",          no_argument,       NULL, OPT_NO_AUTOSTART },
+        { "open-browser",          no_argument,       NULL, OPT_OPEN_BROWSER },
         { "static-dir",            required_argument, NULL, OPT_STATIC_DIR },
         { "auth",                  required_argument, NULL, OPT_AUTH },
         { "readonly",              no_argument,       NULL, OPT_READONLY },
@@ -226,6 +253,7 @@ int main(int argc, char **argv)
             case OPT_NO_XIONGMAI: cfg.no_xiongmai = true; break;
             case OPT_NO_DIRECTED_BCAST: cfg.no_directed_broadcast = true; break;
             case OPT_NO_AUTOSTART: no_autostart = true; break;
+            case OPT_OPEN_BROWSER: open_browser = true; break;
             case OPT_STATIC_DIR: ipc_strlcpy(static_arg, optarg, sizeof(static_arg)); break;
             case OPT_AUTH: ipc_strlcpy(basic_auth, optarg, sizeof(basic_auth)); break;
             case OPT_READONLY: readonly_mode = true; break;
@@ -314,9 +342,15 @@ int main(int argc, char **argv)
     }
 
     if (!ipc_is_root()) {
+#ifdef _WIN32
         fprintf(stderr,
-                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP / 大华）全部可用，"
+                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈）全部可用；"
+                "如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
+#else
+        fprintf(stderr,
+                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈）全部可用，"
                 "二层邻居已自动切换为读取 /proc/net/arp。\n");
+#endif
     }
 
     if (basic_auth[0] && !strchr(basic_auth, ':')) {
@@ -351,11 +385,15 @@ int main(int argc, char **argv)
         sb_free(&start_sb);
     }
 
+#ifdef _WIN32
+    SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+#endif
 
     printf("IPC 摄像机发现 Web 服务已启动 (C Native v%s)\n", IPC_VERSION);
     if (!strcmp(host, "0.0.0.0") || !strcmp(host, "::") || !host[0]) {
@@ -369,6 +407,17 @@ int main(int argc, char **argv)
         printf("  -> http://%s:%d\n", host, port);
     }
     fflush(stdout);
+
+#ifdef _WIN32
+    if (open_browser) {
+        char url[128];
+        const char *bhost = (!strcmp(host, "0.0.0.0") || !strcmp(host, "::") || !host[0]) ? "127.0.0.1" : host;
+        snprintf(url, sizeof(url), "http://%s:%d/", bhost, port);
+        ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+    }
+#else
+    (void)open_browser;
+#endif
 
     ipc_http_serve_forever(httpd, &g_stop_flag);
 

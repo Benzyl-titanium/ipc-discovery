@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,11 +138,11 @@ static void xml_scan_elements(const char *xml, size_t len, const char *local_tag
         /* Skip comments, PI, CDATA, closing tags */
         if (xml[i] == '!') {
             if (i + 2 < len && xml[i + 1] == '-' && xml[i + 2] == '-') {
-                const char *end = memmem(xml + i + 3, len - (i + 3), "-->", 3);
+                const char *end = ipc_memmem(xml + i + 3, len - (i + 3), "-->", 3);
                 if (!end) break;
                 i = (size_t)(end - xml) + 3;
             } else if (i + 7 < len && !memcmp(xml + i + 1, "[CDATA[", 7)) {
-                const char *end = memmem(xml + i + 8, len - (i + 8), "]]>", 3);
+                const char *end = ipc_memmem(xml + i + 8, len - (i + 8), "]]>", 3);
                 if (!end) break;
                 i = (size_t)(end - xml) + 3;
             } else {
@@ -196,11 +195,11 @@ static void xml_scan_elements(const char *xml, size_t len, const char *local_tag
             if (p >= len) break;
             if (xml[p] == '!') {
                 if (p + 2 < len && xml[p + 1] == '-' && xml[p + 2] == '-') {
-                    const char *e = memmem(xml + p + 3, len - (p + 3), "-->", 3);
+                    const char *e = ipc_memmem(xml + p + 3, len - (p + 3), "-->", 3);
                     if (!e) { scan = len; break; }
                     scan = (size_t)(e - xml) + 3;
                 } else if (p + 7 < len && !memcmp(xml + p + 1, "[CDATA[", 7)) {
-                    const char *e = memmem(xml + p + 8, len - (p + 8), "]]>", 3);
+                    const char *e = ipc_memmem(xml + p + 8, len - (p + 8), "]]>", 3);
                     if (!e) { scan = len; break; }
                     scan = (size_t)(e - xml) + 3;
                 } else {
@@ -343,7 +342,7 @@ void ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_devic
     char *copy = strdup(scope_text);
     if (!copy) return;
     char *save = NULL;
-    for (char *tok = strtok_r(copy, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+    for (char *tok = ipc_strtok_r(copy, " \t\r\n", &save); tok; tok = ipc_strtok_r(NULL, " \t\r\n", &save)) {
         if (raw_out) sv_add_unique(raw_out, tok);
         if (dev) ipc_extract_rtsp_urls(tok, &dev->rtsp_urls);
         const char *rest = NULL;
@@ -453,7 +452,7 @@ static size_t parse_dahua_dvrip(const uint8_t *payload, size_t len, const char *
         for (size_t i = 0; i < txt_len; i++) tcopy[i] = txt[i] ? (char)txt[i] : '\n';
         tcopy[txt_len] = '\0';
         char *save = NULL;
-        for (char *line = strtok_r(tcopy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        for (char *line = ipc_strtok_r(tcopy, "\r\n", &save); line; line = ipc_strtok_r(NULL, "\r\n", &save)) {
             char *col = strchr(line, ':');
             if (!col) continue;
             *col = '\0';
@@ -584,7 +583,7 @@ static size_t parse_dahua_dhip(const uint8_t *payload, size_t len, const char *s
     const char *dcls = jval_str(jval_get(info, "DeviceClass"), "");
     if (dcls[0]) sv_add_unique(&dev->device_types, dcls);
 
-    char *raw_copy = strndup(jtext, msg_len);
+    char *raw_copy = ipc_strndup(jtext, msg_len);
     if (raw_copy) { ipc_extract_rtsp_urls(raw_copy, &dev->rtsp_urls); free(raw_copy); }
     if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
 
@@ -630,7 +629,7 @@ static size_t parse_sadp_xml(const char *xml, size_t len, const char *source_ip,
     if (ipc_xml_find_first(xml, len, "IPv4SubnetMask", buf, sizeof(buf))) ipc_strlcpy(dev->subnet_mask, buf, sizeof(dev->subnet_mask));
     if (ipc_xml_find_first(xml, len, "IPv4Gateway", buf, sizeof(buf))) ipc_strlcpy(dev->gateway, buf, sizeof(dev->gateway));
 
-    char *raw = strndup(xml, len);
+    char *raw = ipc_strndup(xml, len);
     if (raw) { ipc_extract_rtsp_urls(raw, &dev->rtsp_urls); free(raw); }
     if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
 
@@ -666,7 +665,7 @@ static void onvif_match_cb(const char *inner, size_t inner_len, void *vctx)
         char *cp = strdup(xblocks.items[i]);
         if (!cp) continue;
         char *save = NULL;
-        for (char *tok = strtok_r(cp, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        for (char *tok = ipc_strtok_r(cp, " \t\r\n", &save); tok; tok = ipc_strtok_r(NULL, " \t\r\n", &save)) {
             sv_add_unique(&dev->xaddrs, tok);
             ipc_extract_rtsp_urls(tok, &dev->rtsp_urls);
         }
@@ -682,7 +681,7 @@ static void onvif_match_cb(const char *inner, size_t inner_len, void *vctx)
         char *cp = strdup(tblocks.items[i]);
         if (!cp) continue;
         char *save = NULL;
-        for (char *tok = strtok_r(cp, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        for (char *tok = ipc_strtok_r(cp, " \t\r\n", &save); tok; tok = ipc_strtok_r(NULL, " \t\r\n", &save)) {
             sv_add_unique(&dev->device_types, tok);
         }
         free(cp);
@@ -709,7 +708,7 @@ static void onvif_match_cb(const char *inner, size_t inner_len, void *vctx)
     }
 
     /* Extract RTSP URLs from full match text */
-    char *raw = strndup(inner, inner_len);
+    char *raw = ipc_strndup(inner, inner_len);
     if (raw) { ipc_extract_rtsp_urls(raw, &dev->rtsp_urls); free(raw); }
 
     for (size_t i = 0; i < dev->rtsp_urls.count && dev->rtsp_port <= 0; i++) {
@@ -757,7 +756,7 @@ static size_t parse_onvif_xml(const char *xml, size_t len, const char *source_ip
     ipc_xml_find_first(xml, len, "MessageID", msg_id, sizeof(msg_id));
 
     bool is_uniview = (strstr(action, "UniviewProbeMatches") != NULL) ||
-                      (memmem(xml, len, "UniviewProbeMatches", 19) != NULL);
+                      (ipc_memmem(xml, len, "UniviewProbeMatches", 19) != NULL);
 
     struct onvif_parse_ctx ctx = {
         .protocol = is_uniview ? "uniview-wsdiscovery" : "onvif-wsdiscovery",

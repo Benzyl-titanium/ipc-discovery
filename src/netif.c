@@ -2,21 +2,126 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 
-#include <arpa/inet.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
-#include <net/if.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#endif
+
+static void calc_broadcast(const char *addr, const char *mask, char out[46])
+{
+    struct in_addr a, m, b;
+    if (inet_pton(AF_INET, addr, &a) == 1 && inet_pton(AF_INET, mask, &m) == 1) {
+        b.s_addr = a.s_addr | (~m.s_addr);
+        if (inet_ntop(AF_INET, &b, out, 46)) return;
+    }
+    ipc_strlcpy(out, "255.255.255.255", 46);
+}
+
+static int iface_name_cmp(const void *a, const void *b)
+{
+    const ipc_iface_t *ia = (const ipc_iface_t *)a;
+    const ipc_iface_t *ib = (const ipc_iface_t *)b;
+    return strcmp(ia->name, ib->name);
+}
+
+#ifdef _WIN32
+
+size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
+{
+    ULONG buf_sz = 32768;
+    IP_ADAPTER_ADDRESSES *addrs = (IP_ADAPTER_ADDRESSES *)malloc(buf_sz);
+    if (!addrs) return 0;
+    ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST |
+                  GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &buf_sz);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        free(addrs);
+        addrs = (IP_ADAPTER_ADDRESSES *)malloc(buf_sz);
+        if (!addrs) return 0;
+        rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &buf_sz);
+    }
+    if (rc != NO_ERROR) {
+        free(addrs);
+        return 0;
+    }
+
+    size_t count = 0;
+    for (IP_ADAPTER_ADDRESSES *aa = addrs; aa && count < max_out; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+
+        /* Find first usable IPv4 unicast address */
+        IP_ADAPTER_UNICAST_ADDRESS *ua = NULL;
+        char ip_str[46] = "";
+        int prefix_len = 24;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = aa->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+            if (!inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str))) continue;
+            if (!strcmp(ip_str, "0.0.0.0") || !strncmp(ip_str, "127.", 4)) continue;
+            ua = u;
+            prefix_len = (int)u->OnLinkPrefixLength;
+            break;
+        }
+        if (!ua) continue;
+
+        ipc_iface_t item;
+        memset(&item, 0, sizeof(item));
+        if (aa->FriendlyName) {
+            WideCharToMultiByte(CP_UTF8, 0, aa->FriendlyName, -1,
+                                item.name, (int)sizeof(item.name), NULL, NULL);
+        }
+        if (!item.name[0] && aa->AdapterName) {
+            ipc_strlcpy(item.name, aa->AdapterName, sizeof(item.name));
+        }
+        ipc_strlcpy(item.address, ip_str, sizeof(item.address));
+        uint32_t mask_h = (prefix_len <= 0) ? 0U :
+                          (prefix_len >= 32 ? 0xFFFFFFFFU : (~0U << (32 - prefix_len)));
+        struct in_addr ma;
+        ma.s_addr = htonl(mask_h);
+        if (!inet_ntop(AF_INET, &ma, item.netmask, sizeof(item.netmask))) {
+            ipc_strlcpy(item.netmask, "255.255.255.0", sizeof(item.netmask));
+        }
+        calc_broadcast(item.address, item.netmask, item.broadcast);
+        if (aa->PhysicalAddressLength == 6) {
+            ipc_format_mac_bytes(aa->PhysicalAddress, item.mac);
+        }
+        item.ifindex = (uint32_t)aa->IfIndex;
+        out[count++] = item;
+    }
+
+    free(addrs);
+    if (count > 1) qsort(out, count, sizeof(ipc_iface_t), iface_name_cmp);
+    return count;
+}
+
+bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t err_sz)
+{
+    memset(out, 0, sizeof(*out));
+    if (!name || !*name) {
+        if (err) ipc_strlcpy(err, "invalid interface name", err_sz);
+        return false;
+    }
+    ipc_iface_t list[MAX_IFACES];
+    size_t n = ipc_available_interfaces(list, MAX_IFACES);
+    for (size_t i = 0; i < n; i++) {
+        if (!strcasecmp(list[i].name, name) || !strcmp(list[i].address, name)) {
+            *out = list[i];
+            return true;
+        }
+    }
+    if (err) snprintf(err, err_sz, "interface not found or down: %s", name);
+    return false;
+}
+
+#else /* Linux */
 
 static bool ioctl_ipv4(const char *iface, unsigned long req, char out[46])
 {
@@ -48,16 +153,6 @@ static bool ioctl_flags(const char *iface, short *flags_out)
     if (ok && flags_out) *flags_out = ifr.ifr_flags;
     close(fd);
     return ok;
-}
-
-static void calc_broadcast(const char *addr, const char *mask, char out[46])
-{
-    struct in_addr a, m, b;
-    if (inet_pton(AF_INET, addr, &a) == 1 && inet_pton(AF_INET, mask, &m) == 1) {
-        b.s_addr = a.s_addr | (~m.s_addr);
-        if (inet_ntop(AF_INET, &b, out, 46)) return;
-    }
-    ipc_strlcpy(out, "255.255.255.255", 46);
 }
 
 static void read_iface_mac(const char *iface, char out[18])
@@ -107,14 +202,8 @@ bool ipc_interface_details(const char *name, ipc_iface_t *out, char *err, size_t
     }
     ipc_strlcpy(out->name, name, sizeof(out->name));
     read_iface_mac(name, out->mac);
+    out->ifindex = (uint32_t)if_nametoindex(name);
     return true;
-}
-
-static int iface_name_cmp(const void *a, const void *b)
-{
-    const ipc_iface_t *ia = (const ipc_iface_t *)a;
-    const ipc_iface_t *ib = (const ipc_iface_t *)b;
-    return strcmp(ia->name, ib->name);
 }
 
 size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
@@ -135,6 +224,8 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
     return count;
 }
 
+#endif /* _WIN32 */
+
 static int iface_rank(const char *name, int *subrank)
 {
     static const char *const preferred[] = { "eth0", "eno1", "enp0s3", "br0", "br-lan", "lan", NULL };
@@ -142,13 +233,17 @@ static int iface_rank(const char *name, int *subrank)
     for (int i = 0; preferred[i]; i++) {
         if (!strcmp(name, preferred[i])) { *subrank = i; return 0; }
     }
-    if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2)) return 1;
+    if (!strncmp(name, "en", 2) || !strncmp(name, "eth", 3) || !strncmp(name, "em", 2) ||
+        ipc_strcasestr(name, "ethernet") || strstr(name, "以太网")) return 1;
     if (!strncmp(name, "br", 2)) return 2;
-    if (!strncmp(name, "wl", 2)) return 3;
+    if (!strncmp(name, "wl", 2) || ipc_strcasestr(name, "wi-fi") ||
+        ipc_strcasestr(name, "wlan") || strstr(name, "无线")) return 3;
     if (!strncmp(name, "docker", 6) || !strncmp(name, "veth", 4) || !strncmp(name, "virbr", 5) ||
         !strncmp(name, "cni", 3) || !strncmp(name, "flannel", 7) || !strncmp(name, "tailscale", 9) ||
         !strncmp(name, "tun", 3) || !strncmp(name, "tap", 3) || !strncmp(name, "wg", 2) ||
-        !strncmp(name, "zt", 2)) return 8;
+        !strncmp(name, "zt", 2) || ipc_strcasestr(name, "vmware") || ipc_strcasestr(name, "virtual") ||
+        ipc_strcasestr(name, "vethernet") || ipc_strcasestr(name, "hyper-v") ||
+        ipc_strcasestr(name, "wsl") || ipc_strcasestr(name, "loopback")) return 8;
     if (!strncmp(name, "wan", 3) || !strncmp(name, "wwan", 4) || !strncmp(name, "ppp", 3)) return 9;
     return 5;
 }
@@ -180,9 +275,9 @@ bool ipc_select_interface(const char *requested, ipc_iface_t *out, char *err, si
     return true;
 }
 
-static void bind_to_device(int fd, const char *iface, strvec_t *warnings)
+static void bind_to_device(ipc_sock_t fd, const char *iface, strvec_t *warnings)
 {
-#ifdef SO_BINDTODEVICE
+#if defined(SO_BINDTODEVICE) && !defined(_WIN32)
     if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)(strlen(iface) + 1)) != 0) {
         if (errno == EPERM || errno == EACCES) {
             ipc_warning_once(warnings, "SO_BINDTODEVICE 未授权（非 root 模式）：已退回标准多播/路由绑定");
@@ -197,61 +292,61 @@ static void bind_to_device(int fd, const char *iface, strvec_t *warnings)
 #endif
 }
 
-static void set_nonblock_cloexec(int fd)
+static ipc_sock_t make_udp_socket(const char *iface, const char *local_ip, uint16_t port,
+                                  bool reuse_addr, bool fallback_ephemeral,
+                                  const char *mcast_group, strvec_t *warnings, char *err, size_t err_sz)
 {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int fdfl = fcntl(fd, F_GETFD, 0);
-    if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
-}
-
-static int make_udp_socket(const char *iface, const char *local_ip, uint16_t port,
-                           bool reuse_addr, bool fallback_ephemeral,
-                           const char *mcast_group, strvec_t *warnings, char *err, size_t err_sz)
-{
-    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (fd < 0) {
-        if (err) snprintf(err, err_sz, "socket(): %s", strerror(errno));
-        return -1;
+    char ebuf[128];
+    ipc_sock_t fd = (ipc_sock_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (!IPC_SOCK_VALID(fd)) {
+        if (err) snprintf(err, err_sz, "socket(): %s", ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
+        return IPC_INVALID_SOCK;
     }
+    ipc_sock_disable_udp_connreset(fd);
     int one = 1;
-    if (reuse_addr) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    if (reuse_addr) ipc_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ipc_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     int buf_sz = 1024 * 1024;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    ipc_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    ipc_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
     bind_to_device(fd, iface, warnings);
 
     struct in_addr local_addr;
     inet_pton(AF_INET, local_ip, &local_addr);
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &local_addr, sizeof(local_addr));
-    unsigned char ttl = 1;
-    unsigned char loop = 0;
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &local_addr, sizeof(local_addr));
+#ifdef _WIN32
+    DWORD ttl = 1, loop = 0;
+#else
+    unsigned char ttl = 1, loop = 0;
+#endif
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
     sa.sin_port = htons(port);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    if (bind((SOCKET_CAST)fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        int berr = ipc_sock_errno();
         if (fallback_ephemeral) {
-            char msg[192];
+            char msg[256];
             snprintf(msg, sizeof(msg),
                      "Dahua UDP/%u could not be bound; using a temporary source port: %s",
-                     port, strerror(errno));
+                     port, ipc_sock_strerror(berr, ebuf, sizeof(ebuf)));
             ipc_warning_once(warnings, msg);
             sa.sin_port = 0;
-            if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-                if (err) snprintf(err, err_sz, "bind(0): %s", strerror(errno));
-                close(fd);
-                return -1;
+            if (bind((SOCKET_CAST)fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                if (err) snprintf(err, err_sz, "bind(0): %s",
+                                  ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
+                ipc_close_sock(fd);
+                return IPC_INVALID_SOCK;
             }
         } else {
-            if (err) snprintf(err, err_sz, "bind(%u): %s", port, strerror(errno));
-            close(fd);
-            return -1;
+            if (err) snprintf(err, err_sz, "bind(%u): %s", port,
+                              ipc_sock_strerror(berr, ebuf, sizeof(ebuf)));
+            ipc_close_sock(fd);
+            return IPC_INVALID_SOCK;
         }
     }
 
@@ -260,55 +355,69 @@ static int make_udp_socket(const char *iface, const char *local_ip, uint16_t por
         memset(&mreq, 0, sizeof(mreq));
         inet_pton(AF_INET, mcast_group, &mreq.imr_multiaddr);
         mreq.imr_interface = local_addr;
-        if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        if (ipc_setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
             if (!fallback_ephemeral) {
-                if (err) snprintf(err, err_sz, "IP_ADD_MEMBERSHIP(%s): %s", mcast_group, strerror(errno));
-                close(fd);
-                return -1;
+                if (err) snprintf(err, err_sz, "IP_ADD_MEMBERSHIP(%s): %s", mcast_group,
+                                  ipc_sock_strerror(ipc_sock_errno(), ebuf, sizeof(ebuf)));
+                ipc_close_sock(fd);
+                return IPC_INVALID_SOCK;
             }
         }
     }
 
-    set_nonblock_cloexec(fd);
+    ipc_sock_set_nonblock(fd);
+    ipc_sock_set_cloexec(fd);
     return fd;
 }
 
-static int make_sadp6_socket(const char *iface)
+static ipc_sock_t make_sadp6_socket(uint32_t ifidx)
 {
-    unsigned int ifidx = if_nametoindex(iface);
-    if (ifidx == 0) return -1;
-    int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-    if (fd < 0) return -1;
+    if (ifidx == 0) return IPC_INVALID_SOCK;
+    ipc_sock_t fd = (ipc_sock_t)socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (!IPC_SOCK_VALID(fd)) return IPC_INVALID_SOCK;
+    ipc_sock_disable_udp_connreset(fd);
     int one = 1, hops = 1, loop = 0;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifidx, sizeof(ifidx));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
+    ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    ipc_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef _WIN32
+    DWORD widx = (DWORD)ifidx;
+    ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &widx, sizeof(widx));
+#else
+    unsigned int uidx = (unsigned int)ifidx;
+    ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &uidx, sizeof(uidx));
+#endif
+    ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+    ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
 
     struct sockaddr_in6 sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin6_family = AF_INET6;
     sa.sin6_port = htons(SADP_PORT);
     sa.sin6_addr = in6addr_any;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
+    if (bind((SOCKET_CAST)fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        ipc_close_sock(fd);
+        return IPC_INVALID_SOCK;
     }
     struct ipv6_mreq mreq;
     memset(&mreq, 0, sizeof(mreq));
     inet_pton(AF_INET6, SADP_IPV6_GROUP, &mreq.ipv6mr_multiaddr);
     mreq.ipv6mr_interface = ifidx;
-    if (setsockopt(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
-        close(fd);
-        return -1;
+    if (ipc_setsockopt(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        ipc_close_sock(fd);
+        return IPC_INVALID_SOCK;
     }
-    set_nonblock_cloexec(fd);
+    ipc_sock_set_nonblock(fd);
+    ipc_sock_set_cloexec(fd);
     return fd;
 }
 
-static int make_layer2_socket(const char *iface, int *err_no)
+static ipc_sock_t make_layer2_socket(const char *iface, int *err_no)
 {
+#ifdef _WIN32
+    (void)iface;
+    if (err_no) *err_no = 0;
+    return IPC_INVALID_SOCK;
+#else
     int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd < 0) {
         if (err_no) *err_no = errno;
@@ -330,13 +439,15 @@ static int make_layer2_socket(const char *iface, int *err_no)
         close(fd);
         return -1;
     }
-    set_nonblock_cloexec(fd);
+    ipc_sock_set_nonblock(fd);
+    ipc_sock_set_cloexec(fd);
     return fd;
+#endif
 }
 
-static void add_sock_entry(ipc_sockset_t *socks, int fd, const char *name, bool is_l2)
+static void add_sock_entry(ipc_sockset_t *socks, ipc_sock_t fd, const char *name, bool is_l2)
 {
-    if (fd < 0 || socks->count >= MAX_SOCKETS) return;
+    if (!IPC_SOCK_VALID(fd) || socks->count >= MAX_SOCKETS) return;
     socks->entries[socks->count].fd = fd;
     ipc_strlcpy(socks->entries[socks->count].name, name, sizeof(socks->entries[0].name));
     socks->entries[socks->count].is_layer2 = is_l2;
@@ -347,13 +458,13 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
                       ipc_sockset_t *socks, strvec_t *warnings, char *err, size_t err_sz)
 {
     memset(socks, 0, sizeof(*socks));
-    socks->onvif_fd = -1;
-    socks->sadp_fd = -1;
-    socks->sadp6_fd = -1;
-    socks->dvrip_fd = -1;
-    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
-    socks->xiongmai_fd = -1;
-    socks->layer2_fd = -1;
+    socks->onvif_fd = IPC_INVALID_SOCK;
+    socks->sadp_fd = IPC_INVALID_SOCK;
+    socks->sadp6_fd = IPC_INVALID_SOCK;
+    socks->dvrip_fd = IPC_INVALID_SOCK;
+    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
+    socks->xiongmai_fd = IPC_INVALID_SOCK;
+    socks->layer2_fd = IPC_INVALID_SOCK;
 
     if (!ipc_select_interface(cfg->interface, iface_out, err, err_sz)) {
         return false;
@@ -361,9 +472,9 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
 
     char serr[160];
     if (!cfg->no_onvif) {
-        int fd = make_udp_socket(iface_out->name, iface_out->address, WS_DISCOVERY_SOURCE_PORT,
-                                 true, false, NULL, warnings, serr, sizeof(serr));
-        if (fd >= 0) {
+        ipc_sock_t fd = make_udp_socket(iface_out->name, iface_out->address, WS_DISCOVERY_SOURCE_PORT,
+                                        true, false, NULL, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(fd)) {
             socks->onvif_fd = fd;
             add_sock_entry(socks, fd, "onvif", false);
         } else {
@@ -375,9 +486,9 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
     }
 
     if (!cfg->no_sadp) {
-        int fd = make_udp_socket(iface_out->name, iface_out->address, SADP_PORT,
-                                 true, false, WS_DISCOVERY_GROUP, warnings, serr, sizeof(serr));
-        if (fd >= 0) {
+        ipc_sock_t fd = make_udp_socket(iface_out->name, iface_out->address, SADP_PORT,
+                                        true, false, WS_DISCOVERY_GROUP, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(fd)) {
             socks->sadp_fd = fd;
             add_sock_entry(socks, fd, "sadp", false);
         } else {
@@ -386,17 +497,17 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
                      SADP_PORT, serr);
             ipc_warning_once(warnings, msg);
         }
-        int fd6 = make_sadp6_socket(iface_out->name);
-        if (fd6 >= 0) {
+        ipc_sock_t fd6 = make_sadp6_socket(iface_out->ifindex);
+        if (IPC_SOCK_VALID(fd6)) {
             socks->sadp6_fd = fd6;
             add_sock_entry(socks, fd6, "sadp6", false);
         }
     }
 
     if (!cfg->no_dahua) {
-        int fd = make_udp_socket(iface_out->name, iface_out->address, DAHUA_DVRIP_SOURCE_PORT,
-                                 false, true, NULL, warnings, serr, sizeof(serr));
-        if (fd >= 0) {
+        ipc_sock_t fd = make_udp_socket(iface_out->name, iface_out->address, DAHUA_DVRIP_SOURCE_PORT,
+                                        false, true, NULL, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(fd)) {
             socks->dvrip_fd = fd;
             add_sock_entry(socks, fd, "dahua-dvrip", false);
         } else {
@@ -408,9 +519,9 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
         static const uint16_t dhip_src_ports[3] = { 37809, 37810, 37811 };
         for (int i = 0; i < 3; i++) {
             const char *mgroup = (dhip_src_ports[i] == 37810) ? DAHUA_DHIP_GROUP : NULL;
-            int dfd = make_udp_socket(iface_out->name, iface_out->address, dhip_src_ports[i],
-                                      false, true, mgroup, warnings, serr, sizeof(serr));
-            if (dfd >= 0) {
+            ipc_sock_t dfd = make_udp_socket(iface_out->name, iface_out->address, dhip_src_ports[i],
+                                             false, true, mgroup, warnings, serr, sizeof(serr));
+            if (IPC_SOCK_VALID(dfd)) {
                 socks->dhip_fds[i] = dfd;
                 char sname[32];
                 snprintf(sname, sizeof(sname), "dahua-dhip-%u", dhip_src_ports[i]);
@@ -425,26 +536,33 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
     }
 
     if (!cfg->no_xiongmai) {
-        int xfd = make_udp_socket(iface_out->name, iface_out->address, XIONGMAI_PORT,
-                                  true, true, NULL, warnings, serr, sizeof(serr));
-        if (xfd >= 0) {
+        ipc_sock_t xfd = make_udp_socket(iface_out->name, iface_out->address, XIONGMAI_PORT,
+                                         true, true, NULL, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(xfd)) {
             socks->xiongmai_fd = xfd;
             add_sock_entry(socks, xfd, "xiongmai", false);
         }
     }
 
     int l2_err = 0;
-    int l2fd = make_layer2_socket(iface_out->name, &l2_err);
-    if (l2fd >= 0) {
+    ipc_sock_t l2fd = make_layer2_socket(iface_out->name, &l2_err);
+    if (IPC_SOCK_VALID(l2fd)) {
         socks->layer2_fd = l2fd;
         add_sock_entry(socks, l2fd, "layer2", true);
-    } else if (l2_err == EPERM || l2_err == EACCES) {
-        ipc_warning_once(warnings,
-            "AF_PACKET 未授权（非 root 模式）：无法实时嗅探 ARP/DHCP 帧，已自动切换为读取内核 /proc/net/arp 邻居表");
     } else {
-        char msg[220];
-        snprintf(msg, sizeof(msg), "ARP/DHCP listener could not be opened: %s", strerror(l2_err));
-        ipc_warning_once(warnings, msg);
+#ifdef _WIN32
+        ipc_warning_once(warnings,
+            "Windows 原生模式：主动协议全部可用，二层邻居已自动读取 Windows 内核 ARP 表 (GetIpNetTable)");
+#else
+        if (l2_err == EPERM || l2_err == EACCES) {
+            ipc_warning_once(warnings,
+                "AF_PACKET 未授权（非 root 模式）：无法实时嗅探 ARP/DHCP 帧，已自动切换为读取内核 /proc/net/arp 邻居表");
+        } else {
+            char msg[220];
+            snprintf(msg, sizeof(msg), "ARP/DHCP listener could not be opened: %s", strerror(l2_err));
+            ipc_warning_once(warnings, msg);
+        }
+#endif
     }
 
     if (socks->count == 0) {
@@ -458,14 +576,15 @@ void ipc_close_sockets(ipc_sockset_t *socks)
 {
     if (!socks) return;
     for (size_t i = 0; i < socks->count; i++) {
-        if (socks->entries[i].fd >= 0) {
-            close(socks->entries[i].fd);
-            socks->entries[i].fd = -1;
+        if (IPC_SOCK_VALID(socks->entries[i].fd)) {
+            ipc_close_sock(socks->entries[i].fd);
+            socks->entries[i].fd = IPC_INVALID_SOCK;
         }
     }
     socks->count = 0;
-    socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd = socks->xiongmai_fd = socks->layer2_fd = -1;
-    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = -1;
+    socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd =
+        socks->xiongmai_fd = socks->layer2_fd = IPC_INVALID_SOCK;
+    socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
 }
 
 static size_t format_onvif_probe(char *buf, size_t sz, const char *uuid, bool uniview)
@@ -559,10 +678,10 @@ void ipc_build_probes(ipc_probes_t *p)
     p->xiongmai_len = 20;
 }
 
-int ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t port,
+int ipc_sendto_nb(ipc_sock_t fd, const void *buf, size_t len, const char *ip, uint16_t port,
                   const char *label, strvec_t *warnings)
 {
-    if (fd < 0 || !buf || len == 0 || !ip) return 0;
+    if (!IPC_SOCK_VALID(fd) || !buf || len == 0 || !ip) return 0;
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
@@ -570,18 +689,19 @@ int ipc_sendto_nb(int fd, const void *buf, size_t len, const char *ip, uint16_t 
     if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1) return 0;
 
     for (int attempt = 0; attempt < 3; attempt++) {
-        ssize_t r = sendto(fd, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+        ptrdiff_t r = ipc_sendto_data(fd, buf, len, (struct sockaddr *)&dst, sizeof(dst));
         if (r >= 0) return 1;
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+        int e = ipc_sock_errno();
+        if (ipc_sock_is_wouldblock(e)) {
             if (attempt < 2) {
-                struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-                poll(&pfd, 1, 15);
+                ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)fd, .events = POLLOUT, .revents = 0 };
+                ipc_poll(&pfd, 1, 15);
                 continue;
             }
             return 0;
         }
-        char msg[220];
-        snprintf(msg, sizeof(msg), "%s send failed: %s", label, strerror(errno));
+        char ebuf[128], msg[220];
+        snprintf(msg, sizeof(msg), "%s send failed: %s", label, ipc_sock_strerror(e, ebuf, sizeof(ebuf)));
         ipc_warning_once(warnings, msg);
         return 0;
     }
@@ -592,7 +712,7 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                         const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings)
 {
     uint64_t sent = 0;
-    if (socks->onvif_fd >= 0) {
+    if (IPC_SOCK_VALID(socks->onvif_fd)) {
         sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->onvif, probes->onvif_len,
                                         WS_DISCOVERY_GROUP, WS_DISCOVERY_PORT, "ONVIF multicast", warnings);
         if (!cfg->no_uniview) {
@@ -605,24 +725,24 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
             }
         }
     }
-    if (socks->sadp_fd >= 0) {
+    if (IPC_SOCK_VALID(socks->sadp_fd)) {
         sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp, probes->sadp_len,
                                         WS_DISCOVERY_GROUP, SADP_PORT, "SADP multicast", warnings);
     }
-    if (socks->sadp6_fd >= 0) {
+    if (IPC_SOCK_VALID(socks->sadp6_fd)) {
         struct sockaddr_in6 dst6;
         memset(&dst6, 0, sizeof(dst6));
         dst6.sin6_family = AF_INET6;
         dst6.sin6_port = htons(SADP_PORT);
-        dst6.sin6_scope_id = if_nametoindex(iface->name);
+        dst6.sin6_scope_id = iface->ifindex;
         if (inet_pton(AF_INET6, SADP_IPV6_GROUP, &dst6.sin6_addr) == 1) {
-            if (sendto(socks->sadp6_fd, probes->sadp, probes->sadp_len, 0,
-                       (struct sockaddr *)&dst6, sizeof(dst6)) >= 0) {
+            if (ipc_sendto_data(socks->sadp6_fd, probes->sadp, probes->sadp_len,
+                                (struct sockaddr *)&dst6, sizeof(dst6)) >= 0) {
                 sent++;
             }
         }
     }
-    if (socks->xiongmai_fd >= 0) {
+    if (IPC_SOCK_VALID(socks->xiongmai_fd)) {
         sent += (uint64_t)ipc_sendto_nb(socks->xiongmai_fd, probes->xiongmai, probes->xiongmai_len,
                                         "255.255.255.255", XIONGMAI_PORT, "Xiongmai broadcast", warnings);
         if (!cfg->no_directed_broadcast && iface->broadcast[0] &&
@@ -631,7 +751,7 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                                             iface->broadcast, XIONGMAI_PORT, "Xiongmai directed broadcast", warnings);
         }
     }
-    if (socks->dvrip_fd >= 0) {
+    if (IPC_SOCK_VALID(socks->dvrip_fd)) {
         sent += (uint64_t)ipc_sendto_nb(socks->dvrip_fd, probes->dvrip, probes->dvrip_len,
                                         "255.255.255.255", DAHUA_DVRIP_PORT, "Dahua DVRIP broadcast", warnings);
     }
@@ -639,7 +759,7 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
         { 37810, 1 }, { 37820, 1 }, { 8087, 2 }
     };
     for (int i = 0; i < 3; i++) {
-        if (socks->dhip_fds[i] < 0) continue;
+        if (!IPC_SOCK_VALID(socks->dhip_fds[i])) continue;
         for (int r = 0; r < dhip_ep[i].repeat; r++) {
             sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip, probes->dhip_len,
                                             DAHUA_DHIP_GROUP, dhip_ep[i].dst_port, "Dahua DHIP multicast", warnings);
@@ -651,6 +771,44 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
 size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
                          ipc_device_t **out_list, size_t max_out, uint64_t now_ms)
 {
+#ifdef _WIN32
+    uint32_t filter_idx = 0;
+    if (iface_name && *iface_name) {
+        ipc_iface_t det;
+        if (ipc_interface_details(iface_name, &det, NULL, 0)) filter_idx = det.ifindex;
+    }
+    ULONG sz = 0;
+    GetIpNetTable(NULL, &sz, FALSE);
+    if (sz == 0) return 0;
+    MIB_IPNETTABLE *tbl = (MIB_IPNETTABLE *)malloc(sz);
+    if (!tbl) return 0;
+    if (GetIpNetTable(tbl, &sz, FALSE) != NO_ERROR) {
+        free(tbl);
+        return 0;
+    }
+    size_t count = 0;
+    for (DWORD i = 0; i < tbl->dwNumEntries && count < max_out; i++) {
+        const MIB_IPNETROW *row = &tbl->table[i];
+        if (filter_idx != 0 && row->dwIndex != filter_idx) continue;
+        if (row->dwType != MIB_IPNET_TYPE_DYNAMIC && row->dwType != MIB_IPNET_TYPE_STATIC) continue;
+        if (row->dwPhysAddrLen != 6) continue;
+        char mac[18], ip[46];
+        ipc_format_mac_bytes(row->bPhysAddr, mac);
+        if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) continue;
+        if (local_mac && *local_mac && !strcmp(mac, local_mac)) continue;
+        struct in_addr a;
+        a.s_addr = row->dwAddr;
+        if (!inet_ntop(AF_INET, &a, ip, sizeof(ip))) continue;
+        if (!strcmp(ip, "0.0.0.0") || !strncmp(ip, "224.", 4) || !strncmp(ip, "239.", 4)) continue;
+        ipc_device_t *d = ipc_device_new("arp", ip, now_ms);
+        if (!d) continue;
+        ipc_strlcpy(d->ip, ip, sizeof(d->ip));
+        ipc_strlcpy(d->mac, mac, sizeof(d->mac));
+        out_list[count++] = d;
+    }
+    free(tbl);
+    return count;
+#else
     FILE *fp = fopen("/proc/net/arp", "r");
     if (!fp) return 0;
     char line[256];
@@ -677,10 +835,25 @@ size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
     }
     fclose(fp);
     return count;
+#endif
 }
 
-int ipc_acquire_lock(char *err, size_t err_sz)
+ipc_lock_t ipc_acquire_lock(char *err, size_t err_sz)
 {
+#ifdef _WIN32
+    HANDLE h = CreateMutexA(NULL, FALSE, "Local\\ipc-discovery-scan-lock");
+    if (!h) {
+        if (err) ipc_strlcpy(err, "cannot create Windows scan mutex", err_sz);
+        return IPC_INVALID_LOCK;
+    }
+    DWORD w = WaitForSingleObject(h, 0);
+    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+        CloseHandle(h);
+        if (err) ipc_strlcpy(err, "another IP camera discovery scan is already running", err_sz);
+        return IPC_INVALID_LOCK;
+    }
+    return (ipc_lock_t)h;
+#else
     const char *path = (access("/run", W_OK) == 0) ? "/run/ipc-discovery.lock" : "/tmp/ipc-discovery.lock";
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
@@ -693,12 +866,20 @@ int ipc_acquire_lock(char *err, size_t err_sz)
         return -1;
     }
     return fd;
+#endif
 }
 
-void ipc_release_lock(int fd)
+void ipc_release_lock(ipc_lock_t lock)
 {
-    if (fd >= 0) {
-        flock(fd, LOCK_UN);
-        close(fd);
+#ifdef _WIN32
+    if (lock) {
+        ReleaseMutex((HANDLE)lock);
+        CloseHandle((HANDLE)lock);
     }
+#else
+    if (lock >= 0) {
+        flock(lock, LOCK_UN);
+        close(lock);
+    }
+#endif
 }

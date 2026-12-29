@@ -15,7 +15,7 @@ service_triggers() {
 start_service() {
 	local enabled host port interface probe_interval scan_wait retries
 	local online_window cache_ttl max_entries oui_file
-	local onvif uniview sadp dahua directed_broadcast autostart
+	local onvif uniview sadp dahua xiongmai directed_broadcast autostart
 	local auth readonly disable_temp_route
 
 	config_load ipc-discovery-web
@@ -36,6 +36,7 @@ start_service() {
 	config_get_bool uniview main uniview 1
 	config_get_bool sadp main sadp 1
 	config_get_bool dahua main dahua 1
+	config_get_bool xiongmai main xiongmai 1
 	config_get_bool directed_broadcast main directed_broadcast 1
 	config_get_bool autostart main autostart 1
 	config_get auth main auth ""
@@ -59,6 +60,7 @@ start_service() {
 	[ "$uniview" -eq 1 ] || procd_append_param command --no-uniview
 	[ "$sadp" -eq 1 ] || procd_append_param command --no-sadp
 	[ "$dahua" -eq 1 ] || procd_append_param command --no-dahua
+	[ "$xiongmai" -eq 1 ] || procd_append_param command --no-xiongmai
 	[ "$directed_broadcast" -eq 1 ] || procd_append_param command --no-directed-broadcast
 	[ "$autostart" -eq 1 ] || procd_append_param command --no-autostart
 	[ -n "$auth" ] && procd_append_param command --auth "$auth"
