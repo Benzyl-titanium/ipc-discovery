@@ -12,6 +12,10 @@
     'dahua-dhip': { label: 'DHIP', cls: 'proto-dahua' },
     'dahua-http': { label: 'DH-HTTP', cls: 'proto-dahua' },
     'xiongmai-dvrip': { label: 'XM', cls: 'proto-xm' },
+    'tplink-escp': { label: 'TP-ESCP', cls: 'proto-netdev' },
+    'tplink-switch-http': { label: 'TP-Switch', cls: 'proto-netdev' },
+    'switch-http': { label: 'Switch', cls: 'proto-netdev' },
+    'lldp': { label: 'LLDP', cls: 'proto-netdev' },
     'arp': { label: 'ARP', cls: 'proto-l2' },
     'dhcp': { label: 'DHCP', cls: 'proto-l2' }
   };
@@ -90,6 +94,7 @@
 
     tabCountAll: document.getElementById('tab-count-all'),
     tabCountCamera: document.getElementById('tab-count-camera'),
+    tabCountNetdev: document.getElementById('tab-count-netdev'),
     tabCountCandidate: document.getElementById('tab-count-candidate'),
     tabCountOnline: document.getElementById('tab-count-online'),
 
@@ -423,6 +428,7 @@
 
     const total = Number(result.count || devices.length || 0);
     const cameras = Number(result.camera_count || 0);
+    const netdevs = Number(result.netdev_count || 0);
     const candidates = Number(result.candidate_count || 0);
     const ouiCount = Number(result.oui_match_count || 0);
     const online = Number(result.online_count || 0);
@@ -445,6 +451,7 @@
 
     els.tabCountAll.textContent = String(total);
     els.tabCountCamera.textContent = String(cameras);
+    if (els.tabCountNetdev) els.tabCountNetdev.textContent = String(netdevs);
     els.tabCountCandidate.textContent = String(candidates);
     els.tabCountOnline.textContent = String(online);
 
@@ -469,6 +476,7 @@
 
   function matchesFilterAndSearch(device) {
     if (state.filter === 'camera' && device.classification !== 'camera') return false;
+    if (state.filter === 'netdev' && device.classification !== 'network-device') return false;
     if (state.filter === 'candidate' && device.classification !== 'layer2-candidate') return false;
     if (state.filter === 'online' && device.presence !== 'online') return false;
 
@@ -587,7 +595,9 @@
 
       const classBadge = device.classification === 'camera'
         ? el('span', { className: 'badge badge-camera' }, '协议确认')
-        : el('span', { className: 'badge badge-candidate' }, '二层候选');
+        : (device.classification === 'network-device'
+            ? el('span', { className: 'badge badge-netdev' }, '网络设备')
+            : el('span', { className: 'badge badge-candidate' }, '二层候选'));
 
       const tr = el('tr', null, [
         el('td', { className: 'mono', style: 'font-weight: 600' }, display(device.ip)),
@@ -642,12 +652,21 @@
       rtspDisplayNode = '-';
     }
 
+    const clsText = device.classification === 'camera'
+      ? '协议确认摄像机 (' + device.classification_basis + ')'
+      : (device.classification === 'network-device'
+          ? '网络设备 / 交换机 (' + device.classification_basis + ')'
+          : '二层候选设备 (' + device.classification_basis + ')');
+    const rtspPortText = device.rtsp_port
+      ? String(device.rtsp_port)
+      : (device.classification === 'camera' ? '554 (默认未显式上报)' : '-');
+
     const rows = [
       ['IPv4 地址', display(device.ip)],
       ['子网掩码 / 网关', (device.subnet_mask || '-') + ' / ' + (device.gateway || '-')],
       ['MAC 地址', display(device.mac)],
       ['在线状态', device.presence === 'online' ? '在线' : '最近出现'],
-      ['资产分类', device.classification === 'camera' ? '协议确认摄像机 (' + device.classification_basis + ')' : '二层候选设备 (' + device.classification_basis + ')'],
+      ['资产分类', clsText],
       ['发现协议', (device.protocols || []).join(', ') || '-'],
       ['制造商', display(device.manufacturer) + (device.manufacturer_source ? ' (来源: ' + device.manufacturer_source + ')' : '')],
       ['OUI 厂商提示', display(device.oui_vendor)],
@@ -657,7 +676,7 @@
       ['固件版本', display(device.firmware)],
       ['Endpoint / UUID', display(device.endpoint)],
       ['Web 管理地址', normalizeAdminUrl(device) || display(device.web_url)],
-      ['HTTP / RTSP / 命令端口', display(device.http_port) + ' / ' + display(device.rtsp_port) + ' / ' + display(device.command_port)],
+      ['HTTP / RTSP / 命令端口', display(device.http_port) + ' / ' + rtspPortText + ' / ' + display(device.command_port)],
       ['RTSP 视频流地址', rtspDisplayNode],
       ['激活状态 / DHCP', (device.activated === null ? '-' : (device.activated ? '已激活' : '未激活')) + ' / ' + (device.dhcp === null ? '-' : (device.dhcp ? '开启' : '关闭'))],
       ['视频通道数', display(device.video_sources)],

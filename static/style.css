@@ -750,6 +750,11 @@ body {
   color: #1d4ed8;
 }
 
+.badge-netdev {
+  background: #cffafe;
+  color: #0e7490;
+}
+
 .badge-candidate {
   background: var(--warning-soft);
   color: #b45309;
@@ -793,6 +798,11 @@ body {
 .proto-xm {
   background: #ccfbf1;
   color: #0f766e;
+}
+
+.proto-netdev {
+  background: #e0f2fe;
+  color: #0369a1;
 }
 
 .proto-l2 {

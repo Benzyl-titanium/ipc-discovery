@@ -1008,6 +1008,67 @@ static const char *SOAP_ENDPOINT_REF =
     "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">"
     "<s:Body><tds:GetEndpointReference/></s:Body></s:Envelope>";
 
+bool ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz)
+{
+    if (banner_out && banner_sz > 0) banner_out[0] = '\0';
+    if (!ip || !*ip || port <= 0 || port > 65535) return false;
+    ipc_sock_t rfd = tcp_connect_timeout(ip, port, 350);
+    if (!IPC_SOCK_VALID(rfd)) return false;
+
+    bool ok = false;
+    char req[256];
+    int rn = snprintf(req, sizeof(req),
+                      "OPTIONS rtsp://%s:%d/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: IPCDiscovery\r\n\r\n",
+                      ip, port);
+    if (rn > 0 && send_all_timeout(rfd, req, (size_t)rn, 400)) {
+        ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)rfd, .events = POLLIN, .revents = 0 };
+        if (ipc_poll(&pfd, 1, 450) > 0) {
+            char rbuf[1024];
+            ptrdiff_t n = ipc_recv_data(rfd, rbuf, sizeof(rbuf) - 1);
+            if (n > 8) {
+                rbuf[n] = '\0';
+                if (!strncmp(rbuf, "RTSP/1.0", 8)) {
+                    ok = true;
+                    char *srv = ipc_strcasestr(rbuf, "\nserver:");
+                    if (srv && banner_out && banner_sz > 0) {
+                        srv += 8;
+                        char *eol = strpbrk(srv, "\r\n");
+                        if (eol) *eol = '\0';
+                        ipc_trim(srv);
+                        bool has_digit = false;
+                        for (const char *p = srv; *p; p++) if (isdigit((unsigned char)*p)) has_digit = true;
+                        if (has_digit && strncasecmp(srv, "gsoap", 5) &&
+                            strncasecmp(srv, "rtsp server", 11) && strncasecmp(srv, "live555", 7)) {
+                            ipc_strlcpy(banner_out, srv, banner_sz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ipc_close_sock(rfd);
+    return ok;
+}
+
+static bool extract_html_title(const char *html, char *out, size_t out_sz)
+{
+    if (!html || !out || out_sz == 0) return false;
+    out[0] = '\0';
+    const char *s = ipc_strcasestr(html, "<title");
+    if (!s) return false;
+    s = strchr(s, '>');
+    if (!s) return false;
+    s++;
+    const char *e = ipc_strcasestr(s, "</title>");
+    if (!e || e <= s) return false;
+    size_t len = (size_t)(e - s);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, s, len);
+    out[len] = '\0';
+    ipc_trim(out);
+    return out[0] != '\0';
+}
+
 static const char *SOAP_CTYPE = "application/soap+xml; charset=utf-8";
 
 static void enrich_via_onvif_and_rtsp(ipc_device_t *dev, const char *ip, int port,
@@ -1107,40 +1168,14 @@ static void enrich_via_onvif_and_rtsp(ipc_device_t *dev, const char *ip, int por
 
     /* 6. RTSP OPTIONS probe on TCP 554 */
     if (dev->rtsp_port <= 0) {
-        ipc_sock_t rfd = tcp_connect_timeout(ip, 554, 350);
-        if (IPC_SOCK_VALID(rfd)) {
-            char req[256];
-            int rn = snprintf(req, sizeof(req),
-                              "OPTIONS rtsp://%s:554/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: IPCDiscovery\r\n\r\n",
-                              ip);
-            if (rn > 0 && send_all_timeout(rfd, req, (size_t)rn, 400)) {
-                ipc_pollfd_t pfd = { .fd = (SOCKET_CAST)rfd, .events = POLLIN, .revents = 0 };
-                if (ipc_poll(&pfd, 1, 450) > 0) {
-                    char rbuf[1024];
-                    ptrdiff_t n = ipc_recv_data(rfd, rbuf, sizeof(rbuf) - 1);
-                    if (n > 8) {
-                        rbuf[n] = '\0';
-                        if (!strncmp(rbuf, "RTSP/1.0", 8)) {
-                            dev->rtsp_port = 554;
-                            char *srv = ipc_strcasestr(rbuf, "\nserver:");
-                            if (srv && !dev->firmware[0]) {
-                                srv += 8;
-                                char *eol = strpbrk(srv, "\r\n");
-                                if (eol) *eol = '\0';
-                                ipc_trim(srv);
-                                bool has_digit = false;
-                                for (const char *p = srv; *p; p++) if (isdigit((unsigned char)*p)) has_digit = true;
-                                if (has_digit && strncasecmp(srv, "gsoap", 5) &&
-                                    strncasecmp(srv, "rtsp server", 11) && strncasecmp(srv, "live555", 7)) {
-                                    ipc_strlcpy(dev->firmware, srv, sizeof(dev->firmware));
-                                }
-                            }
-                        }
-                    }
-                }
+        char rbanner[193] = "";
+        if (ipc_probe_rtsp_port(ip, 554, rbanner, sizeof(rbanner))) {
+            dev->rtsp_port = 554;
+            if (!dev->firmware[0] && rbanner[0]) {
+                ipc_strlcpy(dev->firmware, rbanner, sizeof(dev->firmware));
             }
-            ipc_close_sock(rfd);
         }
+        dev->rtsp_probed = true;
     }
 }
 
@@ -1421,6 +1456,74 @@ static ipc_device_t *probe_single_http_endpoint(const char *ip, int port, uint64
                 ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
                 enrich_via_onvif_and_rtsp(dev, ip, port, oui_db);
             }
+        } else if (r.body && ipc_strcasestr(r.body, "logoninfo") &&
+                   (ipc_strcasestr(r.body, "g_product") || strstr(r.body, "普联技术") ||
+                    strstr(r.body, "美科星") || strstr(r.body, "迅捷") ||
+                    ipc_strcasestr(r.body, "tp-link"))) {
+            /* TP-Link / Mercury / FAST Web-Managed & Cloud-Managed Switches (e.g. TL-SG2008D) */
+            const char *vendor = "TP-Link";
+            const char *def_model = "TP-Link 网管交换机";
+            if (strstr(r.body, "g_product = 0") || strstr(r.body, "g_product=0")) {
+                vendor = "Mercury";
+                def_model = "Mercury 网管交换机";
+            } else if (strstr(r.body, "g_product = 1") || strstr(r.body, "g_product=1")) {
+                vendor = "FAST";
+                def_model = "FAST 网管交换机";
+            }
+            dev = ipc_device_new("tplink-switch-http", ip, now_ms);
+            if (dev) {
+                ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                ipc_strlcpy(dev->manufacturer, vendor, sizeof(dev->manufacturer));
+                ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                char title[129] = "";
+                if (extract_html_title(r.body, title, sizeof(title))) {
+                    ipc_strlcpy(dev->model, title, sizeof(dev->model));
+                } else {
+                    ipc_strlcpy(dev->model, def_model, sizeof(dev->model));
+                }
+                dev->http_port = port;
+                dev->http_probed = true;
+                ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+            }
+        } else if (r.body || r.server[0]) {
+            /* Generic Switch / Router / Network Device Web UI fingerprint */
+            char title[129] = "";
+            extract_html_title(r.body ? r.body : "", title, sizeof(title));
+            static const struct { const char *kw; const char *vendor; } net_sigs[] = {
+                {"tl-sg", "TP-Link"}, {"tl-sl", "TP-Link"}, {"tl-sh", "TP-Link"},
+                {"tl-st", "TP-Link"}, {"jetstream", "TP-Link"}, {"tp-link", "TP-Link"},
+                {"prosafe", "Netgear"}, {"netgear", "Netgear"},
+                {"h3c", "H3C"}, {"ruijie", "Ruijie"}, {"mikrotik", "MikroTik"},
+                {"routeros", "MikroTik"}, {"ubiquiti", "Ubiquiti"}, {"unifi", "Ubiquiti"},
+                {"openwrt", "OpenWrt"}, {"kwrt", "Kwrt"}, {"immortalwrt", "ImmortalWrt"},
+                {"luci", "OpenWrt"}, {"cisco", "Cisco"}, {"d-link", "D-Link"},
+                {"switch", ""}, {"交换机", ""}, {NULL, NULL}
+            };
+            const char *matched_vendor = NULL;
+            bool matched = false;
+            for (int i = 0; net_sigs[i].kw; i++) {
+                if ((title[0] && ipc_strcasestr(title, net_sigs[i].kw)) ||
+                    (r.server[0] && ipc_strcasestr(r.server, net_sigs[i].kw))) {
+                    matched = true;
+                    matched_vendor = net_sigs[i].vendor;
+                    break;
+                }
+            }
+            if (matched) {
+                dev = ipc_device_new("switch-http", ip, now_ms);
+                if (dev) {
+                    ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+                    if (matched_vendor && matched_vendor[0]) {
+                        ipc_strlcpy(dev->manufacturer, matched_vendor, sizeof(dev->manufacturer));
+                        ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                    }
+                    if (title[0]) ipc_strlcpy(dev->model, title, sizeof(dev->model));
+                    else if (r.server[0]) ipc_strlcpy(dev->model, r.server, sizeof(dev->model));
+                    dev->http_port = port;
+                    dev->http_probed = true;
+                    ipc_build_web_url(ip, port, "http", dev->web_url, sizeof(dev->web_url));
+                }
+            }
         }
         http_resp_free(&r);
         return dev;
@@ -1569,4 +1672,117 @@ ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t
     }
     oui_db_free(&oui_db);
     return found;
+}
+
+/* ---------------- Automatic LAN Enrichment (RTSP/554 + OUI-Matched HTTP) ---------------- */
+
+typedef struct {
+    char          ip[46];
+    bool          check_rtsp;
+    bool          check_http;
+    bool          rtsp_ok;
+    char          rtsp_banner[193];
+    ipc_device_t *http_dev;
+} enrich_item_t;
+
+typedef struct {
+    enrich_item_t *items;
+    size_t         count;
+    size_t         next_idx;
+    ipc_mutex_t    lock;
+    uint64_t       now_ms;
+    oui_db_t       oui_db;
+} enrich_pool_t;
+
+static void *enrich_worker_fn(void *arg)
+{
+    enrich_pool_t *pool = (enrich_pool_t *)arg;
+    for (;;) {
+        ipc_mutex_lock(&pool->lock);
+        if (pool->next_idx >= pool->count) {
+            ipc_mutex_unlock(&pool->lock);
+            break;
+        }
+        enrich_item_t *it = &pool->items[pool->next_idx++];
+        ipc_mutex_unlock(&pool->lock);
+
+        if (it->check_rtsp) {
+            it->rtsp_ok = ipc_probe_rtsp_port(it->ip, 554, it->rtsp_banner, sizeof(it->rtsp_banner));
+        }
+        if (it->check_http) {
+            it->http_dev = probe_single_http_endpoint(it->ip, 80, pool->now_ms, &pool->oui_db);
+        }
+    }
+    return NULL;
+}
+
+void ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strvec_t *skip_ips)
+{
+    if (!cache || cache->count == 0) return;
+
+    enrich_item_t items[24];
+    size_t nitems = 0;
+
+    for (size_t i = 0; i < cache->count && nitems < 24; i++) {
+        ipc_device_t *d = cache->items[i];
+        if (!d->ip[0] || !ipc_is_ipv4(d->ip)) continue;
+        if (local_ip && !strcmp(d->ip, local_ip)) continue;
+        if (skip_ips && sv_contains(skip_ips, d->ip)) continue;
+
+        bool is_cam = false, is_net = false;
+        for (size_t p = 0; p < d->protocols.count; p++) {
+            if (ipc_is_active_camera_protocol(d->protocols.items[p])) is_cam = true;
+            if (ipc_is_network_device_protocol(d->protocols.items[p])) is_net = true;
+        }
+
+        bool want_rtsp = is_cam && !d->rtsp_probed && d->rtsp_port <= 0;
+        bool want_http = !is_cam && !is_net && !d->http_probed && d->oui_vendor[0] != '\0';
+        if (!want_rtsp && !want_http) continue;
+
+        memset(&items[nitems], 0, sizeof(items[nitems]));
+        ipc_strlcpy(items[nitems].ip, d->ip, sizeof(items[nitems].ip));
+        items[nitems].check_rtsp = want_rtsp;
+        items[nitems].check_http = want_http;
+        if (want_rtsp) d->rtsp_probed = true;
+        if (want_http) d->http_probed = true;
+        nitems++;
+    }
+
+    if (nitems == 0) return;
+
+    enrich_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.items = items;
+    pool.count = nitems;
+    pool.now_ms = ipc_now_ms();
+    ipc_mutex_init(&pool.lock);
+    oui_db_init(&pool.oui_db, NULL);
+
+    int nworkers = (nitems < 12) ? (int)nitems : 12;
+    ipc_thread_t tids[12];
+    int launched = 0;
+    for (int i = 0; i < nworkers; i++) {
+        if (ipc_thread_create(&tids[launched], enrich_worker_fn, &pool, false)) launched++;
+    }
+    for (int i = 0; i < launched; i++) ipc_thread_join(tids[i]);
+
+    oui_db_free(&pool.oui_db);
+    ipc_mutex_destroy(&pool.lock);
+
+    for (size_t i = 0; i < nitems; i++) {
+        if (items[i].rtsp_ok) {
+            for (size_t c = 0; c < cache->count; c++) {
+                ipc_device_t *d = cache->items[c];
+                if (!strcmp(d->ip, items[i].ip)) {
+                    if (d->rtsp_port <= 0) d->rtsp_port = 554;
+                    if (!d->firmware[0] && items[i].rtsp_banner[0]) {
+                        ipc_strlcpy(d->firmware, items[i].rtsp_banner, sizeof(d->firmware));
+                    }
+                }
+            }
+        }
+        if (items[i].http_dev) {
+            ipc_cache_observe(cache, items[i].http_dev);
+        }
+    }
 }

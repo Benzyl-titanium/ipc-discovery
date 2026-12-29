@@ -464,6 +464,7 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
     socks->dvrip_fd = IPC_INVALID_SOCK;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
     socks->xiongmai_fd = IPC_INVALID_SOCK;
+    socks->escp_fd = IPC_INVALID_SOCK;
     socks->layer2_fd = IPC_INVALID_SOCK;
 
     if (!ipc_select_interface(cfg->interface, iface_out, err, err_sz)) {
@@ -544,6 +545,16 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
         }
     }
 
+    /* TP-Link Easy Smart ESCP switch discovery listener (UDP 29809 -> 29808) */
+    {
+        ipc_sock_t efd = make_udp_socket(iface_out->name, iface_out->address, TPLINK_ESCP_SOURCE_PORT,
+                                         true, true, NULL, warnings, serr, sizeof(serr));
+        if (IPC_SOCK_VALID(efd)) {
+            socks->escp_fd = efd;
+            add_sock_entry(socks, efd, "tplink-escp", false);
+        }
+    }
+
     int l2_err = 0;
     ipc_sock_t l2fd = make_layer2_socket(iface_out->name, &l2_err);
     if (IPC_SOCK_VALID(l2fd)) {
@@ -583,7 +594,7 @@ void ipc_close_sockets(ipc_sockset_t *socks)
     }
     socks->count = 0;
     socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd =
-        socks->xiongmai_fd = socks->layer2_fd = IPC_INVALID_SOCK;
+        socks->xiongmai_fd = socks->escp_fd = socks->layer2_fd = IPC_INVALID_SOCK;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
 }
 
@@ -676,6 +687,23 @@ void ipc_build_probes(ipc_probes_t *p)
     };
     memcpy(p->xiongmai, xm_bytes, 20);
     p->xiongmai_len = 20;
+
+    /* TP-Link Easy Smart ESCP discovery probe (36 bytes, op=0, incremented seq, RC4 encrypted) */
+    static uint16_t escp_seq = 1;
+    uint16_t seq = escp_seq++;
+    if (seq == 0) seq = escp_seq++;
+    uint8_t escp_plain[36];
+    memset(escp_plain, 0, sizeof(escp_plain));
+    escp_plain[0] = 0x01; /* version */
+    escp_plain[1] = 0x00; /* op = discovery */
+    escp_plain[8] = 0x02; escp_plain[9] = 0x11; escp_plain[10] = 0x22;
+    escp_plain[11] = 0x33; escp_plain[12] = 0x44; escp_plain[13] = 0x55;
+    escp_plain[14] = (uint8_t)(seq >> 8);
+    escp_plain[15] = (uint8_t)(seq & 0xFF);
+    escp_plain[20] = 0x00; escp_plain[21] = 36; /* total length */
+    escp_plain[32] = 0xFF; escp_plain[33] = 0xFF; /* TLV terminator */
+    ipc_tplink_escp_rc4(escp_plain, p->escp, sizeof(escp_plain));
+    p->escp_len = sizeof(escp_plain);
 }
 
 int ipc_sendto_nb(ipc_sock_t fd, const void *buf, size_t len, const char *ip, uint16_t port,
@@ -749,6 +777,15 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
             strcmp(iface->broadcast, "255.255.255.255") != 0) {
             sent += (uint64_t)ipc_sendto_nb(socks->xiongmai_fd, probes->xiongmai, probes->xiongmai_len,
                                             iface->broadcast, XIONGMAI_PORT, "Xiongmai directed broadcast", warnings);
+        }
+    }
+    if (IPC_SOCK_VALID(socks->escp_fd) && probes->escp_len > 0) {
+        sent += (uint64_t)ipc_sendto_nb(socks->escp_fd, probes->escp, probes->escp_len,
+                                        "255.255.255.255", TPLINK_ESCP_PORT, "TP-Link ESCP broadcast", warnings);
+        if (!cfg->no_directed_broadcast && iface->broadcast[0] &&
+            strcmp(iface->broadcast, "255.255.255.255") != 0) {
+            sent += (uint64_t)ipc_sendto_nb(socks->escp_fd, probes->escp, probes->escp_len,
+                                            iface->broadcast, TPLINK_ESCP_PORT, "TP-Link ESCP directed broadcast", warnings);
         }
     }
     if (IPC_SOCK_VALID(socks->dvrip_fd)) {

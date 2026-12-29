@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.3.0-c"
+#define IPC_VERSION              "1.3.1-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -15,6 +15,8 @@
 #define DAHUA_DHIP_GROUP         "239.255.255.251"
 #define DHIP_HEADER_SIZE         32
 #define XIONGMAI_PORT            34569
+#define TPLINK_ESCP_PORT         29808
+#define TPLINK_ESCP_SOURCE_PORT  29809
 
 #ifdef _WIN32
 #define DEFAULT_OUI_PATH         "C:\\ProgramData\\ipc-discovery\\oui-camera.txt"
@@ -179,6 +181,8 @@ typedef struct {
     uint64_t first_seen_ms;
     uint64_t last_seen_ms;
     uint32_t responses;
+    bool     rtsp_probed;
+    bool     http_probed;
 } ipc_device_t;
 
 /* Device cache */
@@ -208,6 +212,8 @@ typedef struct {
     size_t  dhip_len;
     uint8_t xiongmai[20];
     size_t  xiongmai_len;
+    uint8_t escp[40];
+    size_t  escp_len;
 } ipc_probes_t;
 
 /* Socket set */
@@ -226,6 +232,7 @@ typedef struct {
     ipc_sock_t       dvrip_fd;
     ipc_sock_t       dhip_fds[3];
     ipc_sock_t       xiongmai_fd;
+    ipc_sock_t       escp_fd;
     ipc_sock_t       layer2_fd;
 } ipc_sockset_t;
 
@@ -276,6 +283,7 @@ void     ipc_extract_rtsp_urls(const char *text, strvec_t *out);
 void     ipc_percent_decode(char *s);
 void     ipc_warning_once(strvec_t *warnings, const char *msg);
 bool     ipc_is_active_camera_protocol(const char *proto);
+bool     ipc_is_network_device_protocol(const char *proto);
 void     ipc_config_defaults(ipc_config_t *cfg);
 void     ipc_config_to_json(const ipc_config_t *cfg, strbuf_t *sb);
 void     ipc_iface_to_json(const ipc_iface_t *iface, strbuf_t *sb);
@@ -306,6 +314,7 @@ void   ipc_device_init(ipc_device_t *dev, const char *proto, const char *source_
 void   ipc_device_free(ipc_device_t *dev);
 ipc_device_t *ipc_device_new(const char *proto, const char *source_ip, uint64_t now_ms);
 void   ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_device_t *dev);
+void   ipc_tplink_escp_rc4(const uint8_t *in, uint8_t *out, size_t len);
 size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
                              uint64_t now_ms, ipc_device_t **out_list, size_t max_out);
 ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t now_ms,
@@ -350,6 +359,8 @@ size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_i
                                  volatile int *cancel_flag, volatile size_t *done_counter,
                                  ipc_device_t **out_list, size_t max_out, int max_workers);
 ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports);
+bool   ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz);
+void   ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strvec_t *skip_ips);
 size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 
 /* ---------- engine.c ---------- */

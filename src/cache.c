@@ -84,6 +84,8 @@ static void merge_device(ipc_device_t *dst, const ipc_device_t *src)
     if (dst->dhcp < 0 && src->dhcp >= 0) dst->dhcp = src->dhcp;
     if (dst->video_sources < 0 && src->video_sources >= 0) dst->video_sources = src->video_sources;
     if (dst->metadata_version < 0 && src->metadata_version >= 0) dst->metadata_version = src->metadata_version;
+    if (src->rtsp_probed) dst->rtsp_probed = true;
+    if (src->http_probed) dst->http_probed = true;
 
     if (mfg_rank(src->manufacturer, src->manufacturer_source) >
         mfg_rank(dst->manufacturer, dst->manufacturer_source)) {
@@ -206,6 +208,14 @@ static bool dev_is_confirmed_camera(const ipc_device_t *dev)
     return false;
 }
 
+static bool dev_is_network_device(const ipc_device_t *dev)
+{
+    for (size_t i = 0; i < dev->protocols.count; i++) {
+        if (ipc_is_network_device_protocol(dev->protocols.items[i])) return true;
+    }
+    return false;
+}
+
 static bool str_contains_ci(const char *hay, const char *needle)
 {
     if (!hay || !needle || !*needle) return false;
@@ -312,13 +322,14 @@ void ipc_build_result_json(ipc_cache_t *cache, const ipc_iface_t *iface,
         }
     }
 
-    size_t online_cnt = 0, recent_cnt = 0, cam_cnt = 0, cand_cnt = 0, oui_cnt = 0;
+    size_t online_cnt = 0, recent_cnt = 0, cam_cnt = 0, netdev_cnt = 0, cand_cnt = 0, oui_cnt = 0;
     for (size_t i = 0; i < cache->count; i++) {
         const ipc_device_t *d = sorted ? sorted[i] : cache->items[i];
         uint64_t age = (now_ms > d->last_seen_ms) ? (now_ms - d->last_seen_ms) : 0;
         if (age <= cache->online_window_ms) online_cnt++;
         else recent_cnt++;
         if (dev_is_confirmed_camera(d)) cam_cnt++;
+        else if (dev_is_network_device(d)) netdev_cnt++;
         else cand_cnt++;
         if (d->oui_vendor[0]) oui_cnt++;
     }
@@ -381,18 +392,20 @@ void ipc_build_result_json(ipc_cache_t *cache, const ipc_iface_t *iface,
 
     sb_appendf(sb,
                ",\"count\":%zu,\"online_count\":%zu,\"recent_count\":%zu,"
-               "\"camera_count\":%zu,\"candidate_count\":%zu,\"oui_match_count\":%zu,"
+               "\"camera_count\":%zu,\"netdev_count\":%zu,\"candidate_count\":%zu,\"oui_match_count\":%zu,"
                "\"cache_size\":%zu,\"devices\":[",
-               cache->count, online_cnt, recent_cnt, cam_cnt, cand_cnt, oui_cnt, cache->count);
+               cache->count, online_cnt, recent_cnt, cam_cnt, netdev_cnt, cand_cnt, oui_cnt, cache->count);
 
     for (size_t i = 0; i < cache->count; i++) {
         const ipc_device_t *d = sorted ? sorted[i] : cache->items[i];
         uint64_t age = (now_ms > d->last_seen_ms) ? (now_ms - d->last_seen_ms) : 0;
         bool is_cam = dev_is_confirmed_camera(d);
+        bool is_net = !is_cam && dev_is_network_device(d);
         const char *presence = (age <= cache->online_window_ms) ? "online" : "recent";
-        const char *cls = is_cam ? "camera" : "layer2-candidate";
+        const char *cls = is_cam ? "camera" : (is_net ? "network-device" : "layer2-candidate");
         const char *basis = is_cam ? "discovery-protocol" :
-                            (d->oui_vendor[0] ? "arp-dhcp-camera-oui" : "arp-dhcp-only");
+                            (is_net ? "network-device-fingerprint" :
+                             (d->oui_vendor[0] ? "arp-dhcp-vendor-oui" : "arp-dhcp-only"));
         strvec_t hints;
         ipc_build_rtsp_hints(d, &hints);
 
@@ -453,6 +466,6 @@ void ipc_error_json(const char *msg, const char *service_json, strbuf_t *sb)
     sb_append(sb, ",\"error\":");
     sb_json_str(sb, msg ? msg : "unknown error");
     sb_append(sb, ",\"warnings\":[],\"devices\":[],\"count\":0,\"online_count\":0,"
-                  "\"recent_count\":0,\"camera_count\":0,\"candidate_count\":0,"
+                  "\"recent_count\":0,\"camera_count\":0,\"netdev_count\":0,\"candidate_count\":0,"
                   "\"oui_match_count\":0,\"cache_size\":0}");
 }

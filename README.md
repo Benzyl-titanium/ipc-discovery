@@ -63,14 +63,18 @@
 | **大华 DVRIP** | `5051`（冲突自动退回临时端口） | `255.255.255.255` | `5050` | 32 字节 `A3` 查询 / `B3` 二进制与文本响应 |
 | **大华 DHIP** | `37809 / 37810 / 37811` | `239.255.255.251` | `37810 / 37820 / 8087` | 32 字节 `DHIP` 头 + `DHDiscover.search` JSON |
 | **雄迈 / 巨峰 UDP** | `34569` | `255.255.255.255` + 子网定向广播 | `34569` | 20 字节 `IPSEARCH_REQ` + JSON 响应（支持小端十六进制 IP 解码） |
+| **TP-Link Easy Smart ESCP** | `29809` | `255.255.255.255` + 子网定向广播 | `29808` | 36 字节静态 RC4 发现请求 + TLV 响应（型号/固件/IP/掩码/网关） |
 
-### 2. 被动二层观察、扩展 OUI 离线表与单设备深度探测
+### 2. 被动二层观察、交换机 / 网络设备识别与 RTSP 端口自动校验
 
-- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）与 **DHCP Discover**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
+- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover** 与 **LLDP (`0x88cc`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
 - **无特权与 Windows 自动回退**：Linux 普通用户自动读取 `/proc/net/arp`，Windows 原生调用 `GetIpNetTable()` 读取系统内核 ARP 表。
-- **主流安防厂商 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link/VIGI、Axis、Hanwha、Reolink、Bosch、科达（Kedacom）、华为（Huawei）等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
-- **单设备一键深度探测（`/api/probe-device`）**：在设备详情弹窗中可对任意二层候选设备或指定 IP 一键发起 HTTP/ONVIF/ISAPI/LAPI/RTSP 多端口（默认 `80, 8080, 8000`）定向指纹补全。
-- **严格准确性边界**：仅收到主动协议响应的设备才标记为 **协议确认摄像机 (`camera`)**；纯 ARP/DHCP 观察仅标记为 **二层候选 (`layer2-candidate`)**，不会仅凭 MAC OUI 误判为摄像机。
+- **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
+- **自动 RTSP `554` 校验与交换机 HTTP 指纹补全**：
+  - 对未在 UDP 报文中显式上报 `RtspPort` 的已确认摄像机，自动发起极速 TCP `554` `RTSP OPTIONS` 探测并在详情页准确展示 RTSP 端口；
+  - 对命中网络设备/安防 OUI 的二层候选设备自动补全 HTTP 指纹（如 TP-Link `TL-SG2008D` 等 Web 网管交换机），归类为独立的 **网络设备 (`network-device`)** 并生成可点击管理入口，不污染摄像机计数；
+  - 仍支持在详情弹窗中对任意 IP 点击「深度探测」手动执行多端口（`80, 8080, 8000`）指纹探测。
+- **严格准确性边界**：资产明确划分为 **协议确认摄像机 (`camera`)**、**网络设备 (`network-device`)** 与 **二层候选 (`layer2-candidate`)**，不会仅凭 MAC OUI 误判为摄像机。
 
 ### 3. 跨网段 / 免预配路由主动探测（L3 Scan）
 

@@ -306,6 +306,22 @@ bool ipc_is_active_camera_protocol(const char *proto)
     return false;
 }
 
+bool ipc_is_network_device_protocol(const char *proto)
+{
+    if (!proto) return false;
+    static const char *const netdev[] = {
+        "tplink-escp",
+        "tplink-switch-http",
+        "switch-http",
+        "lldp",
+        NULL
+    };
+    for (int i = 0; netdev[i]; i++) {
+        if (!strcmp(proto, netdev[i])) return true;
+    }
+    return false;
+}
+
 bool ipc_is_root(void)
 {
 #ifdef _WIN32
@@ -843,9 +859,21 @@ static const struct { const char *prefix; const char *vendor; } BUILTIN_OUIS[] =
     {"7c:7a:91","Xiongmai"},{"c0:3d:46","Xiongmai"},
     /* EZVIZ (萤石) */
     {"d4:90:9c","EZVIZ"},{"f0:81:73","EZVIZ"},
-    /* TP-Link / VIGI */
-    {"98:da:c4","TP-Link"},{"54:af:97","TP-Link"},{"e4:fa:c4","TP-Link"},
-    {"b0:a7:b9","TP-Link"},{"78:8c:b5","TP-Link"},
+    /* TP-Link (VIGI Cameras, Managed/Easy Smart Switches & Routers) */
+    {"74:39:89","TP-Link"},{"98:da:c4","TP-Link"},{"54:af:97","TP-Link"},
+    {"e4:fa:c4","TP-Link"},{"b0:a7:b9","TP-Link"},{"78:8c:b5","TP-Link"},
+    {"50:c7:bf","TP-Link"},{"b0:be:76","TP-Link"},{"c0:06:c3","TP-Link"},
+    {"1c:3b:f3","TP-Link"},{"3c:84:6a","TP-Link"},{"d8:07:b6","TP-Link"},
+    {"ec:08:6b","TP-Link"},{"f4:f2:6d","TP-Link"},{"ac:84:c6","TP-Link"},
+    {"60:32:b1","TP-Link"},{"28:87:ba","TP-Link"},{"9c:53:22","TP-Link"},
+    {"a8:42:a1","TP-Link"},{"14:eb:b6","TP-Link"},{"50:91:e3","TP-Link"},
+    /* H3C / Ruijie / Ubiquiti / MikroTik / Netgear / D-Link / Cisco */
+    {"00:0f:e2","H3C"},{"38:22:d6","H3C"},{"70:f9:6d","H3C"},
+    {"00:1a:a9","Ruijie"},{"58:69:6c","Ruijie"},{"80:05:88","Ruijie"},
+    {"00:15:6d","Ubiquiti"},{"24:a4:3c","Ubiquiti"},{"78:8a:20","Ubiquiti"},
+    {"f0:9f:c2","Ubiquiti"},{"4c:5e:0c","MikroTik"},{"64:d1:54","MikroTik"},
+    {"d4:ca:6d","MikroTik"},{"00:09:5b","Netgear"},{"28:c6:8e","Netgear"},
+    {"00:17:9a","D-Link"},{"1c:7e:e5","D-Link"},{"00:1b:d5","Cisco"},
     /* Axis Communications */
     {"00:40:8c","Axis"},{"ac:cc:8e","Axis"},{"b8:a4:4f","Axis"},
     /* Hanwha Vision / Wisenet */

@@ -87,6 +87,7 @@ static void test_util_and_json(void)
     EXPECT_STREQ(oui_db_lookup(&db, "84:9a:40:11:22:33"), "Hikvision", "OUI Hikvision");
     EXPECT_STREQ(oui_db_lookup(&db, "e4:e6:6c:33:b2:29"), "Tiandy", "OUI Tiandy");
     EXPECT_STREQ(oui_db_lookup(&db, "00:12:12:aa:bb:cc"), "Xiongmai", "OUI Xiongmai");
+    EXPECT_STREQ(oui_db_lookup(&db, "74:39:89:c8:6a:fa"), "TP-Link", "OUI TP-Link TL-SG2008D");
     EXPECT_STREQ(oui_db_lookup(&db, "ac:cc:8e:01:02:03"), "Axis", "OUI Axis");
     EXPECT_STREQ(oui_db_lookup(&db, "ec:71:db:01:02:03"), "Reolink", "OUI Reolink");
     EXPECT_STREQ(oui_db_lookup(&db, "02:00:00:00:00:01"), "", "OUI unknown");
@@ -250,6 +251,40 @@ static void test_sadp_dvrip_dhip_xiongmai(void)
         EXPECT(list[0]->command_port == 34567, "Xiongmai TCPPort");
         ipc_device_free(list[0]);
     }
+    /* 5. TP-Link Easy Smart ESCP response (RC4 encrypted UDP 29809) */
+    uint8_t escp_plain[128];
+    memset(escp_plain, 0, sizeof(escp_plain));
+    escp_plain[0] = 0x01; /* ver */
+    escp_plain[1] = 0x02; /* op = discovery/get response */
+    escp_plain[2] = 0x74; escp_plain[3] = 0x39; escp_plain[4] = 0x89;
+    escp_plain[5] = 0x11; escp_plain[6] = 0x22; escp_plain[7] = 0x33;
+    size_t epos = 32;
+    /* TLV 1: Model "TL-SG108E" */
+    wr_be16(escp_plain + epos, 1); wr_be16(escp_plain + epos + 2, 10);
+    memcpy(escp_plain + epos + 4, "TL-SG108E\0", 10); epos += 14;
+    /* TLV 4: IP 10.0.0.76 */
+    wr_be16(escp_plain + epos, 4); wr_be16(escp_plain + epos + 2, 4);
+    escp_plain[epos + 4] = 10; escp_plain[epos + 5] = 0; escp_plain[epos + 6] = 0; escp_plain[epos + 7] = 76;
+    epos += 8;
+    /* TLV 7: Firmware "1.0.0" */
+    wr_be16(escp_plain + epos, 7); wr_be16(escp_plain + epos + 2, 6);
+    memcpy(escp_plain + epos + 4, "1.0.0\0", 6); epos += 10;
+    /* End TLV */
+    wr_be16(escp_plain + epos, 0xFFFF); wr_be16(escp_plain + epos + 2, 0); epos += 4;
+    wr_be16(escp_plain + 20, (uint16_t)epos);
+    uint8_t escp_enc[128];
+    ipc_tplink_escp_rc4(escp_plain, escp_enc, epos);
+    n = ipc_parse_udp_payload(escp_enc, epos, "10.0.0.76", 5500, list, 4);
+    EXPECT(n == 1, "parse TP-Link ESCP switch response");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "10.0.0.76", "ESCP IP");
+        EXPECT_STREQ(list[0]->mac, "74:39:89:11:22:33", "ESCP MAC");
+        EXPECT_STREQ(list[0]->manufacturer, "TP-Link", "ESCP vendor");
+        EXPECT_STREQ(list[0]->model, "TL-SG108E", "ESCP model");
+        EXPECT_STREQ(list[0]->firmware, "1.0.0", "ESCP firmware");
+        EXPECT(ipc_is_network_device_protocol("tplink-escp"), "ESCP classified as network-device");
+        ipc_device_free(list[0]);
+    }
 }
 
 static void test_layer2_vlan_arp_and_dhcp(void)
@@ -306,6 +341,43 @@ static void test_layer2_vlan_arp_and_dhcp(void)
         EXPECT_STREQ(dev->ip, "192.168.99.77", "DHCP requested IP");
         EXPECT_STREQ(dev->mac, "84:9a:40:aa:bb:cc", "DHCP client MAC");
         EXPECT(dev->dhcp == 1, "DHCP flag");
+        ipc_device_free(dev);
+    }
+
+    /* Raw LLDP (0x88CC) switch broadcast frame */
+    uint8_t lldp[128];
+    memset(lldp, 0, sizeof(lldp));
+    lldp[0] = 0x01; lldp[1] = 0x80; lldp[2] = 0xc2; lldp[3] = 0x00; lldp[4] = 0x00; lldp[5] = 0x0e;
+    wr_be16(lldp + 12, 0x88CC);
+    size_t lp = 14;
+    /* TLV 1 (Chassis ID): subtype 4 (MAC) + 6 bytes */
+    wr_be16(lldp + lp, (uint16_t)((1 << 9) | 7)); lp += 2;
+    lldp[lp++] = 4;
+    lldp[lp++] = 0x74; lldp[lp++] = 0x39; lldp[lp++] = 0x89;
+    lldp[lp++] = 0xc8; lldp[lp++] = 0x6a; lldp[lp++] = 0xfa;
+    /* TLV 5 (System Name): "TL-SG2008D" */
+    const char *sname = "TL-SG2008D";
+    wr_be16(lldp + lp, (uint16_t)((5 << 9) | (uint16_t)strlen(sname))); lp += 2;
+    memcpy(lldp + lp, sname, strlen(sname)); lp += strlen(sname);
+    /* TLV 6 (System Desc): "TP-Link 8-Port Gigabit Switch" */
+    const char *sdesc = "TP-Link 8-Port Gigabit Switch";
+    wr_be16(lldp + lp, (uint16_t)((6 << 9) | (uint16_t)strlen(sdesc))); lp += 2;
+    memcpy(lldp + lp, sdesc, strlen(sdesc)); lp += strlen(sdesc);
+    /* TLV 8 (Mgmt Addr): addrlen=5, subtype=1 (IPv4), 10.0.0.76 */
+    wr_be16(lldp + lp, (uint16_t)((8 << 9) | 6)); lp += 2;
+    lldp[lp++] = 5; lldp[lp++] = 1;
+    lldp[lp++] = 10; lldp[lp++] = 0; lldp[lp++] = 0; lldp[lp++] = 76;
+    /* End TLV */
+    wr_be16(lldp + lp, 0); lp += 2;
+
+    proto = NULL;
+    dev = ipc_parse_layer2_frame(lldp, lp, 7500, &proto);
+    EXPECT(dev != NULL && proto && strcmp(proto, "lldp") == 0, "parse LLDP frame");
+    if (dev) {
+        EXPECT_STREQ(dev->ip, "10.0.0.76", "LLDP mgmt IP");
+        EXPECT_STREQ(dev->mac, "74:39:89:c8:6a:fa", "LLDP chassis MAC");
+        EXPECT_STREQ(dev->name, "TL-SG2008D", "LLDP system name");
+        EXPECT_STREQ(dev->manufacturer, "TP-Link", "LLDP vendor inferred");
         ipc_device_free(dev);
     }
 }

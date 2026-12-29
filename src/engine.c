@@ -468,6 +468,7 @@ static void *worker_thread_fn(void *arg)
     sv_init(&l3_self_ips);
 
     uint64_t next_periodic = ipc_mono_ms();
+    uint64_t next_enrich = 0;
     bool stop_flag = false;
 
     while (!stop_flag) {
@@ -518,6 +519,9 @@ static void *worker_thread_fn(void *arg)
                 }
 
                 absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), &l3_self_ips, &cache, &stats);
+                if (!cancelled) {
+                    ipc_enrich_lan_devices(&cache, iface.address, &l3_self_ips);
+                }
 
                 strvec_t applied_routes;
                 sv_init(&applied_routes);
@@ -572,10 +576,12 @@ static void *worker_thread_fn(void *arg)
             ipc_probes_t p;
             ipc_build_probes(&p);
             stats.probes_sent += ipc_send_round(&socks, &p, &iface, &cfg, &warnings);
-            if (!IPC_SOCK_VALID(socks.layer2_fd)) {
-                absorb_proc_arp(&iface, true, NULL, &cache, &stats);
-            }
+            absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), NULL, &cache, &stats);
             next_periodic = now + (uint64_t)(cfg.probe_interval * 1000.0);
+            next_enrich = now + 1500;
+        } else if (next_enrich > 0 && now >= next_enrich) {
+            next_enrich = 0;
+            ipc_enrich_lan_devices(&cache, iface.address, NULL);
         }
 
         uint64_t wake_at = now + 1000;
@@ -584,8 +590,9 @@ static void *worker_thread_fn(void *arg)
             if (scan_rounds_left > 0 && scan_next_send < wake_at) wake_at = scan_next_send;
             if (is_l3_scan && l3_index < l3_targets.count && l3_next_send < wake_at)
                 wake_at = l3_next_send;
-        } else if (next_periodic < wake_at) {
-            wake_at = next_periodic;
+        } else {
+            if (next_periodic < wake_at) wake_at = next_periodic;
+            if (next_enrich > 0 && next_enrich < wake_at) wake_at = next_enrich;
         }
 
         ipc_pollfd_t pfds[MAX_SOCKETS + 1];
@@ -1200,7 +1207,7 @@ void ipc_engine_status(ipc_engine_t *eng, strbuf_t *sb)
         service_json_unlocked(eng, sb);
         sb_append(sb,
                   ",\"interface\":null,\"warnings\":[],\"devices\":[],\"count\":0,"
-                  "\"online_count\":0,\"recent_count\":0,\"camera_count\":0,"
+                  "\"online_count\":0,\"recent_count\":0,\"camera_count\":0,\"netdev_count\":0,"
                   "\"candidate_count\":0,\"oui_match_count\":0,\"cache_size\":0,"
                   "\"probes_sent\":0,\"datagrams_received\":0,\"arp_packets\":0,\"dhcp_packets\":0}");
         ipc_mutex_unlock(&eng->lock);
@@ -1493,6 +1500,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
     }
 
     absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), self_ips, &cache, &stats);
+    ipc_enrich_lan_devices(&cache, iface.address, self_ips);
 
     strvec_t applied;
     sv_init(&applied);

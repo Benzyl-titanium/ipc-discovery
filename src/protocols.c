@@ -11,6 +11,7 @@
 #define ETH_P_ARP_VAL    0x0806
 #define ETH_P_8021Q_VAL  0x8100
 #define ETH_P_8021AD_VAL 0x88A8
+#define ETH_P_LLDP_VAL   0x88CC
 
 static uint16_t rd_be16(const uint8_t *p)
 {
@@ -848,6 +849,117 @@ static size_t parse_xiongmai_udp(const uint8_t *payload, size_t len, const char 
     return 1;
 }
 
+/* ---------------- TP-Link Easy Smart ESCP (UDP 29808/29809) ---------------- */
+
+void ipc_tplink_escp_rc4(const uint8_t *in, uint8_t *out, size_t len)
+{
+    static const uint8_t STATIC_SBOX[256] = {
+        191,155,227,202, 99,162, 79,104, 49, 18,190,164, 30, 76,189,131,
+         23, 52, 86,106,207,125,126,169,196, 28,172, 58,188,132,160,  3,
+         36,120,144,168, 12,231,116, 44, 41, 97,108,213, 42,198, 32,148,
+        218,107,247,112,204, 14, 66, 68, 91,224,206,235, 33,130,203,178,
+          1,134,199, 78,249,123,  7,145, 73,208,209,100, 74,115, 72,118,
+          8, 22,243,147, 64, 96,  5, 87, 60,113,233,152, 31,219,143,174,
+        232,153,245,158,254, 70,170, 75, 77,215,211, 59, 71,133,214,157,
+        151,  6, 46, 81, 94,136,166,210,  4, 43,241, 29,223,176, 67, 63,
+        186,137,129, 40,248,255, 55, 15, 62,183,222,105,236,197,127, 54,
+        179,194,229,185, 37, 90,237,184, 25,156,173, 26,187,220,  2,225,
+          0,240, 50,251,212,253,167, 17,193,205,177, 21,181,246, 82,226,
+         38,101,163,182,242, 92, 20, 11, 95, 13,230, 16,121,124,109,195,
+        117, 39, 98,239, 84, 56,139,161, 47,201, 51,135,250, 10, 19,150,
+         45,111, 27, 24,142, 80, 85, 83,234,138,216, 57, 93, 65,154,141,
+        122, 34,140,128,238, 88, 89,  9,146,171,149, 53,102, 61,114, 69,
+        217,175,103,228, 35,180,252,200,192,165,159,221,244,110,119, 48
+    };
+    uint8_t s[256];
+    memcpy(s, STATIC_SBOX, 256);
+    uint8_t i = 0, j = 0;
+    for (size_t k = 0; k < len; k++) {
+        i = (uint8_t)(i + 1);
+        j = (uint8_t)(j + s[i]);
+        uint8_t t = s[i]; s[i] = s[j]; s[j] = t;
+        out[k] = (uint8_t)(in[k] ^ s[(uint8_t)(s[i] + s[j])]);
+    }
+}
+
+static size_t parse_tplink_escp(const uint8_t *payload, size_t len, const char *source_ip,
+                                uint64_t now_ms, ipc_device_t **out_list, size_t max_out)
+{
+    if (max_out == 0 || len < 36 || len > 4096) return 0;
+    uint8_t *dec = malloc(len);
+    if (!dec) return 0;
+    ipc_tplink_escp_rc4(payload, dec, len);
+
+    /* ESCP response header: ver == 1, opcode == 2 (GET/discovery response) */
+    uint16_t pkt_len = rd_be16(dec + 20);
+    if (dec[0] != 0x01 || dec[1] != 0x02 || pkt_len < 36 || pkt_len > len) {
+        free(dec);
+        return 0;
+    }
+
+    ipc_device_t *dev = ipc_device_new("tplink-escp", source_ip, now_ms);
+    if (!dev) { free(dec); return 0; }
+    ipc_strlcpy(dev->manufacturer, "TP-Link", sizeof(dev->manufacturer));
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+    ipc_format_mac_bytes(dec + 2, dev->mac);
+    if (!strcmp(dev->mac, "00:00:00:00:00:00")) dev->mac[0] = '\0';
+
+    bool saw_tlv = false;
+    size_t off = 32;
+    while (off + 4 <= pkt_len) {
+        uint16_t t = rd_be16(dec + off);
+        uint16_t l = rd_be16(dec + off + 2);
+        off += 4;
+        if (t == 0xFFFF) break;
+        if (off + l > pkt_len) break;
+        const uint8_t *v = dec + off;
+        off += l;
+
+        if (t == 1 && l > 0) { /* Model / Device type */
+            size_t n = l < sizeof(dev->model) - 1 ? l : sizeof(dev->model) - 1;
+            memcpy(dev->model, v, n); dev->model[n] = '\0'; ipc_trim(dev->model);
+            saw_tlv = true;
+        } else if (t == 2 && l > 0) { /* Hostname / description */
+            size_t n = l < sizeof(dev->name) - 1 ? l : sizeof(dev->name) - 1;
+            memcpy(dev->name, v, n); dev->name[n] = '\0'; ipc_trim(dev->name);
+            saw_tlv = true;
+        } else if (t == 3 && l == 6) {
+            ipc_format_mac_bytes(v, dev->mac);
+            saw_tlv = true;
+        } else if (t == 4 && l == 4) {
+            packed_ipv4(v, dev->ip);
+            saw_tlv = true;
+        } else if (t == 5 && l == 4) {
+            packed_ipv4(v, dev->subnet_mask);
+        } else if (t == 6 && l == 4) {
+            packed_ipv4(v, dev->gateway);
+        } else if (t == 7 && l > 0) { /* Firmware version */
+            size_t n = l < sizeof(dev->firmware) - 1 ? l : sizeof(dev->firmware) - 1;
+            memcpy(dev->firmware, v, n); dev->firmware[n] = '\0'; ipc_trim(dev->firmware);
+            saw_tlv = true;
+        } else if (t == 8 && l > 0 && !dev->model[0]) { /* Hardware version */
+            size_t n = l < sizeof(dev->model) - 1 ? l : sizeof(dev->model) - 1;
+            memcpy(dev->model, v, n); dev->model[n] = '\0'; ipc_trim(dev->model);
+            saw_tlv = true;
+        } else if (t == 9 && l >= 1) {
+            dev->dhcp = (v[l - 1] != 0) ? 1 : 0;
+        }
+    }
+    free(dec);
+
+    if (!saw_tlv && !dev->mac[0]) {
+        ipc_device_free(dev);
+        return 0;
+    }
+    if (!dev->ip[0] && source_ip && ipc_is_ipv4(source_ip)) {
+        ipc_strlcpy(dev->ip, source_ip, sizeof(dev->ip));
+    }
+    dev->http_port = 80;
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, 80, "http", dev->web_url, sizeof(dev->web_url));
+    out_list[0] = dev;
+    return 1;
+}
+
 /* ---------------- UDP Entry Point ---------------- */
 
 size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *source_ip,
@@ -862,6 +974,9 @@ size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *sou
     if (n > 0) return n;
 
     n = parse_xiongmai_udp(payload, len, source_ip, now_ms, out_list, max_out);
+    if (n > 0) return n;
+
+    n = parse_tplink_escp(payload, len, source_ip, now_ms, out_list, max_out);
     if (n > 0) return n;
 
     /* Skip leading whitespace; ignore non-XML payloads quickly */
@@ -914,6 +1029,69 @@ ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t 
         ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
         ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
         if (proto_out) *proto_out = "arp";
+        return dev;
+    }
+
+    if (ethertype == ETH_P_LLDP_VAL) {
+        const uint8_t *p = frame + off;
+        size_t rem = len - off;
+        char mac[18] = "", ip[46] = "", sys_name[129] = "", sys_desc[193] = "";
+        ipc_format_mac_bytes(frame + 6, mac); /* source MAC fallback */
+
+        size_t pos = 0;
+        while (pos + 2 <= rem) {
+            uint16_t tl = rd_be16(p + pos);
+            pos += 2;
+            uint8_t ttype = (uint8_t)(tl >> 9);
+            uint16_t tlen = (uint16_t)(tl & 0x01FF);
+            if (ttype == 0) break;
+            if (pos + tlen > rem) break;
+            const uint8_t *v = p + pos;
+            pos += tlen;
+
+            if (ttype == 1 && tlen == 7 && v[0] == 4) { /* Chassis ID: MAC */
+                ipc_format_mac_bytes(v + 1, mac);
+            } else if (ttype == 5 && tlen > 0) { /* System Name */
+                size_t n = tlen < sizeof(sys_name) - 1 ? tlen : sizeof(sys_name) - 1;
+                memcpy(sys_name, v, n); sys_name[n] = '\0'; ipc_trim(sys_name);
+            } else if (ttype == 6 && tlen > 0) { /* System Description */
+                size_t n = tlen < sizeof(sys_desc) - 1 ? tlen : sizeof(sys_desc) - 1;
+                memcpy(sys_desc, v, n); sys_desc[n] = '\0'; ipc_trim(sys_desc);
+            } else if (ttype == 8 && tlen >= 6 && v[0] == 5 && v[1] == 1) { /* Mgmt Addr IPv4 */
+                packed_ipv4(v + 2, ip);
+            }
+        }
+        if (!mac[0] || !strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff"))
+            return NULL;
+        ipc_device_t *dev = ipc_device_new("lldp", ip, now_ms);
+        if (!dev) return NULL;
+        ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+        if (ip[0]) {
+            ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+            ipc_build_web_url(ip, 80, "http", dev->web_url, sizeof(dev->web_url));
+        }
+        if (sys_name[0]) ipc_strlcpy(dev->name, sys_name, sizeof(dev->name));
+        if (sys_desc[0]) {
+            /* Use first line of System Description as model/firmware summary */
+            char *nl = strpbrk(sys_desc, "\r\n");
+            if (nl) *nl = '\0';
+            ipc_strlcpy(dev->model, sys_desc, sizeof(dev->model));
+            static const struct { const char *kw; const char *vendor; } vendors[] = {
+                {"tp-link","TP-Link"},{"tl-sg","TP-Link"},{"tl-sl","TP-Link"},
+                {"h3c","H3C"},{"huawei","Huawei"},{"ruijie","Ruijie"},
+                {"cisco","Cisco"},{"mikrotik","MikroTik"},{"ubiquiti","Ubiquiti"},
+                {"unifi","Ubiquiti"},{"netgear","Netgear"},{"d-link","D-Link"},
+                {"hikvision","Hikvision"},{"dahua","Dahua"},{NULL,NULL}
+            };
+            for (int i = 0; vendors[i].kw; i++) {
+                if (ipc_strcasestr(sys_desc, vendors[i].kw) || ipc_strcasestr(sys_name, vendors[i].kw)) {
+                    ipc_strlcpy(dev->manufacturer, vendors[i].vendor, sizeof(dev->manufacturer));
+                    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+                    break;
+                }
+            }
+        }
+        if (proto_out) *proto_out = "lldp";
         return dev;
     }
 
