@@ -470,8 +470,8 @@ body {
 }
 
 .settings-panel {
-  margin-top: 16px;
-  padding-top: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
   border-top: 1px dashed var(--border);
 }
 
@@ -612,6 +612,7 @@ body {
   padding: 14px 16px;
   box-shadow: var(--shadow);
   border-left: 4px solid #64748b;
+  min-width: 0;
 }
 
 .stat-card-camera {
