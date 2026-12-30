@@ -23,6 +23,14 @@ all: $(TARGET)
 assets:
 	python3 scripts/gen_assets.py
 
+src/static_assets.h: static/index.html static/app.js static/style.css scripts/gen_assets.py
+	@if command -v python3 >/dev/null 2>&1; then \
+		python3 scripts/gen_assets.py; \
+	elif [ ! -f $@ ]; then \
+		echo "error: python3 is required to generate $@" >&2; \
+		exit 1; \
+	fi
+
 windows:
 	zig cc -target x86_64-windows-gnu -O2 -Wall -Wextra -Werror -std=gnu11 -s -Isrc \
 		$(SRCS) -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o ipc-discovery-web.exe
