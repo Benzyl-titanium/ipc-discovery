@@ -2,7 +2,7 @@
 
 # IPC Discovery Web (C Native)
 
-**零第三方依赖、真正单文件、跨平台（Linux / OpenWrt / macOS / Windows）的 C 语言原生安防摄像机（IPC）与网络视频设备发现 Web 控制台 & CLI 工具**
+**零第三方依赖、真正单文件、支持跨网段/免预配路由探测、跨平台（Linux / OpenWrt / macOS / Windows）的 C 语言原生安防摄像机（IPC）与交换机/网络设备发现 Web 控制台 & CLI 工具**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Benzyl-titanium/ipc-discovery/ci.yml?style=flat-square&label=CI)](.github/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Benzyl-titanium/ipc-discovery?style=flat-square&label=Release)](https://github.com/Benzyl-titanium/ipc-discovery/releases)
@@ -21,7 +21,7 @@
 
 ## 界面预览
 
-### Web 控制台主界面（实机运行于 OpenWrt / Kwrt 路由器）
+### Web 控制台主界面（实机运行于 OpenWrt / Kwrt 路由器，支持同线跨网段发现异网段设备）
 
 ![Web 控制台主界面](docs/screenshot-dashboard.png)
 
@@ -36,9 +36,11 @@
 
 ## 项目简介
 
-**IPC Discovery Web (C Native)** 是一款专为 **OpenWrt / Kwrt 路由器、嵌入式 ARM/MIPS/RISC-V 网关、通用 Linux 服务器以及 Windows 工程调试主机** 设计的安防监控设备资产发现工具。
+**IPC Discovery Web (C Native)** 是一款专为 **OpenWrt / Kwrt 路由器、嵌入式 ARM/MIPS/RISC-V 网关、通用 Linux 服务器以及 Windows / macOS 工程调试主机** 设计的**跨网段安防摄像机与交换机资产发现工具**。
 
-与依赖 Python、Node.js 或 `libexpat` / `libjson-c` / `libubus` 的传统方案不同，本项目完全采用 **纯 C11** 编写，将 Web 前端资源直接内嵌至二进制中，内置多线程 HTTP/1.1 服务、非递归安全 XML 扫描器、深度受限 JSON 编解码器与六协议发现引擎。无论是在路由器还是 Windows 上，**只需单个不到 300 KB 的可执行文件即可独立运行**，无需安装任何运行库或拷贝静态目录。
+针对工程现场常见的「摄像机或网管交换机出厂默认 IP 与本机不在同一网段」痛点，本项目同时支持 **二层跨网段多播/广播自动发现** 与 **免预配路由 L3 跨网段一键探测**（自动挂载临时同网段辅助 IP、原始 ARP 快扫并独立绑定源 IP 发包，扫描完即刻自动回收，无需手工改本机 IP 或配静态路由）。
+
+与依赖 Python、Node.js 或 `libexpat` / `libjson-c` / `libubus` 的传统方案不同，本项目完全采用 **纯 C11** 编写，将 Web 前端资源直接内嵌至二进制中，内置多线程 HTTP/1.1 服务、非递归安全 XML 扫描器、深度受限 JSON 编解码器与多协议发现引擎。无论是在路由器还是 Windows / macOS 上，**只需单个可执行文件即可独立运行**，无需安装任何运行库或拷贝静态目录。
 
 ### 性能与资源占用
 
@@ -61,7 +63,7 @@
 | **宇视 Uniview 扩展** | `3705` | `255.255.255.255` + 子网定向广播 | `3702` | `<tns:UniviewProbe>` |
 | **海康威视 SADP (IPv4 + IPv6)** | `37020` | `239.255.255.250` + `ff02::c` | `37020` | `<Probe><Types>inquiry</Types>...` |
 | **大华 DVRIP** | `5051`（冲突自动退回临时端口） | `255.255.255.255` | `5050` | 32 字节 `A3` 查询 / `B3` 二进制与文本响应 |
-| **大华 DHIP** | `37809 / 37810 / 37811` | `239.255.255.251` | `37810 / 37820 / 8087` | 32 字节 `DHIP` 头 + `DHDiscover.search` JSON |
+| **大华 DHIP** | `37809 / 37810 / 37811` | `239.255.255.251` + `255.255.255.255` | `37810 / 37820 / 8087` | 32 字节 `DHIP` 头 + `DHDiscover.search` JSON（`uni=1 / uni=0` 双模式，兼容跨网段大华摄像机与 `DH-IS/CS/PFS/SG` 交换机） |
 | **雄迈 / 巨峰 UDP** | `34569` | `255.255.255.255` + 子网定向广播 | `34569` | 20 字节 `IPSEARCH_REQ` + JSON 响应（支持小端十六进制 IP 解码） |
 | **天地伟业 / SANNCE NVSS** | `6001` | `234.56.78.9` + `239.255.255.250` + 广播 | `3000 / 4000` | `0xE5E5BEBE` + `SEEKNVSS`（直接读取出厂编号、序列号、内核版本、掩码、网关、通道与命令端口） |
 | **TP-Link Easy Smart ESCP** | `29809` | `255.255.255.255` + 子网定向广播 | `29808` | 36 字节静态 RC4 发现请求 + TLV 响应（型号/固件/IP/掩码/网关） |
@@ -73,7 +75,7 @@
 - **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
 - **自动 RTSP `554` 校验、交换机 HTTP 指纹与局域网型号反查**：
   - 对未在 UDP 报文中显式上报 `RtspPort` 的已确认摄像机，自动发起极速 TCP `554` `RTSP OPTIONS` 探测并在详情页准确展示 RTSP 端口；
-  - 对命中网络设备/安防 OUI 的二层候选设备自动补全 HTTP 指纹（如 TP-Link `TL-SG2008D` 等 Web 网管交换机），并结合局域网 **Reverse DNS PTR**（毫秒级直连局域网 DNS/网关，绝不外发公网）、本地 DHCP 租约文件（如 OpenWrt `/tmp/dhcp.leases`）与 **DHCP Option 12** 自动解析准确设备型号（如 `TL-SG2008D`），归类为独立的 **网络设备 (`network-device`)** 并生成可点击管理入口，不污染摄像机计数；
+  - 自动识别 **大华网管交换机**（如 `DH-IS4100`、`DH-CS` / `DH-PFS` / `DH-SG` 等通过 DHIP 上报 `DeviceClass: TS` 的交换机，标记为 `DH-Switch`）以及命中网络设备/安防 OUI 的二层设备 HTTP 指纹（如 TP-Link `TL-SG2008D` 等 Web 网管交换机），并结合局域网 **Reverse DNS PTR**（毫秒级直连局域网 DNS/网关，绝不外发公网）、本地 DHCP 租约文件（如 OpenWrt `/tmp/dhcp.leases`）与 **DHCP Option 12** 自动解析准确设备型号，统一归类为独立的 **网络设备 (`network-device`)** 并支持查看详情与生成可点击管理入口，不污染摄像机计数或生成误导性的 RTSP 地址；
   - 仍支持在详情弹窗中对任意 IP 点击「深度探测」手动执行多端口（`80, 8080, 8000`）指纹探测。
 - **严格准确性边界**：资产明确划分为 **协议确认摄像机 (`camera`)**、**网络设备 (`network-device`)** 与 **二层候选 (`layer2-candidate`)**，不会仅凭 MAC OUI 误判为摄像机。
 
@@ -83,7 +85,7 @@
 
 - **自定义多端口 HTTP 探测**：支持在 Web 界面或 CLI 指定多端口列表（如 `80,8000,8080`），兼容非标准 Web 管理端口的摄像机与 NVR。
 - **实时进度条与随时取消**：通过 `/api/health` 实时上报 L3 扫描完成进度（`completed / total`），支持点击「取消扫描」或调用 `POST /api/scan/cancel` 毫秒级中止并立即清理临时网络配置。
-- **同交换机 / 同网线免网关模式（网关留空）**：通过 ARP 冲突检测（Linux 使用 **RFC 5227 原始 ARP**，Windows 原生调用 **`SendARP`**）挑选目标子网空闲地址，自动挂载临时辅助 IP 与直连路由（Linux 使用 `ip addr/route`，Windows 原生调用 `AddIPAddress`/`DeleteIPAddress`），扫描结束自动回滚。
+- **同交换机 / 同网线免网关模式（网关留空）**：通过 ARP 冲突检测（Linux 使用 **RFC 5227 原始 ARP**，Windows 原生调用 **`SendARP`**）挑选目标子网空闲地址，自动挂载临时辅助 IP 与直连路由（Linux 使用 `ip addr/route`，Windows 原生调用 `AddIPAddress`/`DeleteIPAddress`），随后执行 **两轮原始 `AF_PACKET` ARP 快扫**（约 0.6s 摸清同线活跃主机，避免刷爆内核 ARP 表）并绑定临时同网段源 IP 收发组播/广播及单播协议探测，扫描结束自动关闭并回滚所有临时网络配置。
 - **跨三层路由器模式（填写网关）**：临时注入目标网段下一跳路由（Linux `ip route add ... metric 2048`，Windows `CreateIpForwardEntry`），扫描完成、取消或收到退出信号均自动清理。
 
 ### 4. 安全加固与真正单文件体验
@@ -123,28 +125,28 @@ flowchart LR
 
 ```sh
 # 根据路由器架构选择对应 .ipk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
-opkg install ./ipc-discovery-web_1.4.0_linux-aarch64.ipk
+opkg install ./ipc-discovery-web_1.4.1_linux-aarch64.ipk
 ```
 
 #### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.4.0-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.4.1-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.4.0-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.4.1-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.4.0-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.4.1-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
 #### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-按芯片下载 `ipc-discovery-web-v1.4.0-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.0-macos-x86_64.zip`（Intel）解压后：
+按芯片下载 `ipc-discovery-web-v1.4.1-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.1-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.0-macos-arm64
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.1-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
@@ -171,8 +173,8 @@ ipc-discovery-web --open-browser
 #### 服务器 Linux（常驻 `systemd` 服务安装）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.4.0-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.4.0-linux-x86_64
+tar -xzf ipc-discovery-web-v1.4.1-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.4.1-linux-x86_64
 sudo sh ./install.sh
 ```
 
@@ -223,7 +225,7 @@ sudo ./ipc-discovery-web
 从任意 Linux 静态二进制打包 OpenWrt `.ipk`（无需 OpenWrt SDK）：
 
 ```bash
-sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.0 aarch64 dist/ipc-discovery-web_1.4.0_linux-aarch64.ipk
+sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.1 aarch64 dist/ipc-discovery-web_1.4.1_linux-aarch64.ipk
 ```
 
 ---
