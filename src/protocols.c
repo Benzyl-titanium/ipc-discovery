@@ -618,6 +618,15 @@ static size_t parse_sadp_xml(const char *xml, size_t len, const char *source_ip,
         ipc_strlcpy(dev->name, buf, sizeof(dev->name));
         if (!dev->model[0]) ipc_strlcpy(dev->model, buf, sizeof(dev->model));
     }
+    if (ipc_strcasestr(dev->name, "ezviz") || ipc_strcasestr(dev->model, "ezviz") ||
+        !strncasecmp(dev->model, "CS-", 3)) {
+        ipc_strlcpy(dev->manufacturer, "EZVIZ", sizeof(dev->manufacturer));
+    } else if (ipc_strcasestr(dev->name, "hilook") || ipc_strcasestr(dev->model, "hilook")) {
+        ipc_strlcpy(dev->manufacturer, "HiLook", sizeof(dev->manufacturer));
+    } else {
+        ipc_strlcpy(dev->manufacturer, "Hikvision", sizeof(dev->manufacturer));
+    }
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
     if (ipc_xml_find_first(xml, len, "SoftwareVersion", buf, sizeof(buf))) ipc_strlcpy(dev->firmware, buf, sizeof(dev->firmware));
     if (ipc_xml_find_first(xml, len, "Uuid", buf, sizeof(buf))) ipc_strlcpy(dev->endpoint, buf, sizeof(dev->endpoint));
     if (ipc_xml_find_first(xml, len, "HttpPort", buf, sizeof(buf))) dev->http_port = ipc_parse_int_str(buf, 0);
@@ -698,6 +707,10 @@ static void onvif_match_cb(const char *inner, size_t inner_len, void *vctx)
         ipc_parse_onvif_scopes(sblocks.items[i], &dev->scopes, dev);
     }
     sv_free(&sblocks);
+    if (!dev->manufacturer[0] && c->protocol && !strcmp(c->protocol, "uniview-wsdiscovery")) {
+        ipc_strlcpy(dev->manufacturer, "Uniview", sizeof(dev->manufacturer));
+        ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+    }
 
     char buf[257];
     if (ipc_xml_find_first(inner, inner_len, "Address", buf, sizeof(buf))) {

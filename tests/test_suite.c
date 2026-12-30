@@ -144,6 +144,8 @@ static void test_onvif_and_uniview(void)
     if (n == 1) {
         EXPECT(sv_contains(&list[0]->protocols, "uniview-wsdiscovery"), "Uniview protocol tag");
         EXPECT_STREQ(list[0]->model, "IPC2122SR3", "Uniview model");
+        EXPECT_STREQ(list[0]->manufacturer, "Uniview", "Uniview manufacturer");
+        EXPECT_STREQ(list[0]->manufacturer_source, "protocol", "Uniview manufacturer source");
         ipc_device_free(list[0]);
     }
 }
@@ -172,6 +174,8 @@ static void test_sadp_dvrip_dhip_xiongmai(void)
         EXPECT_STREQ(list[0]->ip, "10.10.1.20", "SADP IP");
         EXPECT_STREQ(list[0]->mac, "84:9a:40:12:34:56", "SADP MAC");
         EXPECT_STREQ(list[0]->serial, "DS-2CD2043G2-I20240101AAWR12345678", "SADP SN");
+        EXPECT_STREQ(list[0]->manufacturer, "Hikvision", "SADP manufacturer");
+        EXPECT_STREQ(list[0]->manufacturer_source, "protocol", "SADP manufacturer source");
         EXPECT(list[0]->http_port == 80 && list[0]->rtsp_port == 554 && list[0]->command_port == 8000, "SADP ports");
         EXPECT(list[0]->activated == 1 && list[0]->dhcp == 0, "SADP flags");
         ipc_device_free(list[0]);
