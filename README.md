@@ -123,28 +123,28 @@ flowchart LR
 
 ```sh
 # 根据路由器架构选择对应 .ipk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
-opkg install ./ipc-discovery-web_1.3.7.4_linux-aarch64.ipk
+opkg install ./ipc-discovery-web_1.3.8_linux-aarch64.ipk
 ```
 
 #### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.3.7.4-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.3.8-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.3.7.4-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.3.8-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.3.7.4-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.3.8-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
 #### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-按芯片下载 `ipc-discovery-web-v1.3.7.4-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.3.7.4-macos-x86_64.zip`（Intel）解压后：
+按芯片下载 `ipc-discovery-web-v1.3.8-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.3.8-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.3.7.4-macos-arm64
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.3.8-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
@@ -171,8 +171,8 @@ ipc-discovery-web --open-browser
 #### 服务器 Linux（常驻 `systemd` 服务安装）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.3.7.4-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.3.7.4-linux-x86_64
+tar -xzf ipc-discovery-web-v1.3.8-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.3.8-linux-x86_64
 sudo sh ./install.sh
 ```
 
@@ -223,7 +223,7 @@ sudo ./ipc-discovery-web
 从任意 Linux 静态二进制打包 OpenWrt `.ipk`（无需 OpenWrt SDK）：
 
 ```bash
-sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.3.7.4 aarch64 dist/ipc-discovery-web_1.3.7.4_linux-aarch64.ipk
+sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.3.8 aarch64 dist/ipc-discovery-web_1.3.8_linux-aarch64.ipk
 ```
 
 ---
