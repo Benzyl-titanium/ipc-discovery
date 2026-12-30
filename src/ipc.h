@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.4.1-c"
+#define IPC_VERSION              "1.4.2-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -325,6 +325,22 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                         const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings);
 size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
                          ipc_device_t **out_list, size_t max_out, uint64_t now_ms);
+size_t ipc_read_kernel_neighbors(const char *iface_name, const char *local_mac,
+                                 ipc_device_t **out_list, size_t max_out,
+                                 uint64_t now_ms, uint64_t min_seen_ms,
+                                 uint64_t max_stale_age_ms, bool include_stale,
+                                 strvec_t *stale_ips_out);
+size_t ipc_send_arp_verify(ipc_sock_t l2_fd, const ipc_iface_t *iface,
+                           const strvec_t *target_ips);
+#ifdef __linux__
+size_t ipc_parse_netlink_neigh_buf(const void *buf, size_t len, unsigned int filter_ifidx,
+                                   const char *local_mac, uint64_t now_ms,
+                                   uint64_t min_seen_ms, uint64_t max_stale_age_ms,
+                                   bool include_stale, long clk_tck,
+                                   ipc_device_t **out_list, size_t max_out,
+                                   size_t cur_count, strvec_t *stale_ips_out,
+                                   bool *done_out);
+#endif
 ipc_lock_t ipc_acquire_lock(char *err, size_t err_sz);
 void       ipc_release_lock(ipc_lock_t lock);
 

@@ -375,19 +375,36 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
     }
 }
 
-static void absorb_proc_arp(const ipc_iface_t *iface, bool count_as_arp,
+static void absorb_proc_arp(const ipc_iface_t *iface, ipc_sock_t l2_fd,
+                            uint64_t min_seen_ms, bool send_verify,
                             const strvec_t *self_ips, ipc_cache_t *cache, ipc_stats_t *stats)
 {
+    bool has_l2 = IPC_SOCK_VALID(l2_fd);
     ipc_device_t *arp_list[512];
-    size_t n = ipc_read_proc_arp(iface->name, iface->mac, arp_list, 512, ipc_now_ms());
+    strvec_t stale_ips;
+    sv_init(&stale_ips);
+
+    size_t n = ipc_read_kernel_neighbors(iface->name, iface->mac, arp_list, 512,
+                                         ipc_now_ms(), min_seen_ms, cache->cache_ttl_ms,
+                                         !has_l2, has_l2 ? &stale_ips : NULL);
     for (size_t i = 0; i < n; i++) {
         if (self_ips && arp_list[i]->ip[0] && sv_contains(self_ips, arp_list[i]->ip)) {
             ipc_device_free(arp_list[i]);
             continue;
         }
-        if (count_as_arp) stats->arp_packets++;
+        if (!has_l2) stats->arp_packets++;
         ipc_cache_observe(cache, arp_list[i]);
     }
+
+    if (has_l2 && send_verify) {
+        for (size_t i = 0; i < cache->count; i++) {
+            if (cache->items[i]->ip[0]) sv_add_unique(&stale_ips, cache->items[i]->ip);
+        }
+        if (stale_ips.count > 0) {
+            ipc_send_arp_verify(l2_fd, iface, &stale_ips);
+        }
+    }
+    sv_free(&stale_ips);
 }
 
 /* ---------------- L3 Temp-IP UDP Socket Helpers ---------------- */
@@ -704,6 +721,7 @@ static void *worker_thread_fn(void *arg)
 
     uint64_t next_periodic = ipc_mono_ms();
     uint64_t next_enrich = 0;
+    uint64_t cleared_at_ms = 0;
     bool stop_flag = false;
 
     while (!stop_flag) {
@@ -761,7 +779,7 @@ static void *worker_thread_fn(void *arg)
                     l3_http_job = NULL;
                 }
 
-                absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), &l3_self_ips, &cache, &stats);
+                absorb_proc_arp(&iface, socks.layer2_fd, cleared_at_ms, false, &l3_self_ips, &cache, &stats);
                 if (!cancelled) {
                     ipc_enrich_lan_devices(&cache, iface.address, &l3_self_ips);
                 }
@@ -822,7 +840,7 @@ static void *worker_thread_fn(void *arg)
             ipc_probes_t p;
             ipc_build_probes(&p);
             stats.probes_sent += ipc_send_round(&socks, &p, &iface, &cfg, &warnings);
-            absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), NULL, &cache, &stats);
+            absorb_proc_arp(&iface, socks.layer2_fd, cleared_at_ms, true, NULL, &cache, &stats);
             next_periodic = now + (uint64_t)(cfg.probe_interval * 1000.0);
             next_enrich = now + 1500;
         } else if (next_enrich > 0 && now >= next_enrich) {
@@ -924,6 +942,7 @@ static void *worker_thread_fn(void *arg)
                     sb_free(&svc_sb); sb_free(&res_sb);
                 } else if (cmd->type == CMD_CLEAR) {
                     size_t cleared = ipc_cache_clear(&cache);
+                    cleared_at_ms = ipc_now_ms();
                     next_periodic = ipc_mono_ms() + (uint64_t)(cfg.probe_interval * 1000.0);
                     strbuf_t svc_sb, res_sb;
                     sb_init(&svc_sb); sb_init(&res_sb);
@@ -960,6 +979,7 @@ static void *worker_thread_fn(void *arg)
                         scan_rounds_left = cfg.retries;
                         ipc_build_probes(&scan_probes);
                         scan_baseline = stats;
+                        absorb_proc_arp(&iface, socks.layer2_fd, cleared_at_ms, true, NULL, &cache, &stats);
                     }
                 } else if (cmd->type == CMD_L3_SCAN) {
                     if (scan_active) {
@@ -1782,6 +1802,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
 
     uint64_t next_send = ipc_mono_ms();
     int rounds_left = cfg->retries;
+    absorb_proc_arp(&iface, socks.layer2_fd, 0, true, self_ips, &cache, &stats);
     int cli_bcast_left = (cli_temp_socks.count > 0) ? 2 : 0;
     uint64_t cli_bcast_next = next_send;
     size_t l3_idx = 0;
@@ -1880,7 +1901,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         sv_free(&skip);
     }
 
-    absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), self_ips, &cache, &stats);
+    absorb_proc_arp(&iface, socks.layer2_fd, 0, false, self_ips, &cache, &stats);
     ipc_enrich_lan_devices(&cache, iface.address, self_ips);
 
     l3_temp_sockset_close(&cli_temp_socks);

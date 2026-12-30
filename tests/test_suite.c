@@ -7,6 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <linux/neighbour.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -790,6 +795,124 @@ static void test_dahua_switch_dhip_and_probes(void)
            "DHIP bcast probe has uni=0");
 }
 
+#ifdef __linux__
+static size_t append_nl_neigh(uint8_t *buf, size_t off, int ifidx, uint16_t state,
+                              const uint8_t ip4[4], const uint8_t mac6[6],
+                              uint32_t confirmed_ticks)
+{
+    size_t start = off;
+    struct nlmsghdr nh;
+    memset(&nh, 0, sizeof(nh));
+    nh.nlmsg_type = RTM_NEWNEIGH;
+    nh.nlmsg_flags = NLM_F_MULTI;
+
+    struct ndmsg ndm;
+    memset(&ndm, 0, sizeof(ndm));
+    ndm.ndm_family = AF_INET;
+    ndm.ndm_ifindex = ifidx;
+    ndm.ndm_state = state;
+
+    size_t pos = start + NLMSG_HDRLEN;
+    memcpy(buf + pos, &ndm, sizeof(ndm));
+    pos = start + NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(ndm));
+
+    /* NDA_DST */
+    struct rtattr rta;
+    rta.rta_type = NDA_DST;
+    rta.rta_len = (unsigned short)RTA_LENGTH(4);
+    memcpy(buf + pos, &rta, sizeof(rta));
+    memcpy(buf + pos + RTA_LENGTH(0), ip4, 4);
+    pos += RTA_ALIGN(rta.rta_len);
+
+    /* NDA_LLADDR */
+    rta.rta_type = NDA_LLADDR;
+    rta.rta_len = (unsigned short)RTA_LENGTH(6);
+    memcpy(buf + pos, &rta, sizeof(rta));
+    memcpy(buf + pos + RTA_LENGTH(0), mac6, 6);
+    pos += RTA_ALIGN(rta.rta_len);
+
+    /* NDA_CACHEINFO */
+    struct nda_cacheinfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.ndm_confirmed = confirmed_ticks;
+    rta.rta_type = NDA_CACHEINFO;
+    rta.rta_len = (unsigned short)RTA_LENGTH(sizeof(ci));
+    memcpy(buf + pos, &rta, sizeof(rta));
+    memcpy(buf + pos + RTA_LENGTH(0), &ci, sizeof(ci));
+    pos += RTA_ALIGN(rta.rta_len);
+
+    nh.nlmsg_len = (uint32_t)(pos - start);
+    memcpy(buf + start, &nh, sizeof(nh));
+    return start + NLMSG_ALIGN(nh.nlmsg_len);
+}
+
+static void test_linux_netlink_neighbor_staleness(void)
+{
+    uint8_t buf[2048];
+    memset(buf, 0, sizeof(buf));
+    size_t off = 0;
+
+    static const uint8_t ip_live[4]   = {192, 168, 124, 10};
+    static const uint8_t mac_live[6]  = {0xf4, 0x7b, 0x09, 0x11, 0x22, 0x33};
+    static const uint8_t ip_stale[4]  = {192, 168, 1, 110};
+    static const uint8_t mac_stale[6] = {0x8c, 0xe9, 0xb4, 0x72, 0x02, 0x0e};
+    static const uint8_t ip_old[4]    = {192, 168, 1, 189};
+    static const uint8_t mac_old[6]   = {0xf4, 0x7b, 0x09, 0xaa, 0xbb, 0xcc};
+    static const uint8_t ip_fail[4]   = {192, 168, 1, 200};
+    static const uint8_t mac_fail[6]  = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+
+    /* 1. NUD_REACHABLE confirmed 5s ago (500 ticks @ 100Hz) */
+    off = append_nl_neigh(buf, off, 8, NUD_REACHABLE, ip_live, mac_live, 500);
+    /* 2. NUD_STALE confirmed 120s ago (12000 ticks @ 100Hz) */
+    off = append_nl_neigh(buf, off, 8, NUD_STALE, ip_stale, mac_stale, 12000);
+    /* 3. NUD_STALE confirmed 400s ago (40000 ticks > 300s cache_ttl) */
+    off = append_nl_neigh(buf, off, 8, NUD_STALE, ip_old, mac_old, 40000);
+    /* 4. NUD_FAILED must always be ignored */
+    off = append_nl_neigh(buf, off, 8, NUD_FAILED, ip_fail, mac_fail, 100);
+
+    uint64_t now_ms = 10000000ULL;
+    ipc_device_t *out[16] = {0};
+    strvec_t stale_ips;
+    sv_init(&stale_ips);
+    bool done = false;
+
+    /* Case A: AF_PACKET active (include_stale=false) -> ONLY live REACHABLE emitted; STALE collected for ARP verify */
+    size_t cnt = ipc_parse_netlink_neigh_buf(buf, off, 8, "", now_ms, 0, 300000ULL,
+                                             false, 100, out, 16, 0, &stale_ips, &done);
+    EXPECT(cnt == 1, "AF_PACKET mode emits only NUD_REACHABLE neighbor");
+    if (cnt == 1) {
+        EXPECT_STREQ(out[0]->ip, "192.168.124.10", "reachable neighbor IP");
+        EXPECT(out[0]->last_seen_ms == now_ms - 5000ULL, "reachable neighbor uses real confirmed age");
+        ipc_device_free(out[0]);
+    }
+    EXPECT(sv_contains(&stale_ips, "192.168.1.110") && sv_contains(&stale_ips, "192.168.1.189"),
+           "STALE neighbors collected in stale_ips_out for verification");
+    EXPECT(!sv_contains(&stale_ips, "192.168.1.200"), "FAILED neighbor not collected");
+    sv_free(&stale_ips);
+
+    /* Case B: Non-root fallback (include_stale=true, max_stale_age=300s) -> emits REACHABLE + 120s STALE (aged), drops 400s STALE */
+    cnt = ipc_parse_netlink_neigh_buf(buf, off, 8, "", now_ms, 0, 300000ULL,
+                                      true, 100, out, 16, 0, NULL, &done);
+    EXPECT(cnt == 2, "non-root mode includes within-TTL STALE and drops expired STALE");
+    if (cnt == 2) {
+        EXPECT_STREQ(out[1]->ip, "192.168.1.110", "within-TTL stale IP");
+        EXPECT(out[1]->last_seen_ms == now_ms - 120000ULL, "stale neighbor preserves real 120s historical age");
+    }
+    for (size_t i = 0; i < cnt; i++) ipc_device_free(out[i]);
+
+    /* Case C: After cache clear (min_seen_ms = now_ms - 2000) -> pre-clear REACHABLE (5s ago) is NOT resurrected,
+     * but IS queued into stale_ips_out so an active ARP probe can confirm if it is still plugged in. */
+    strvec_t verify_ips;
+    sv_init(&verify_ips);
+    cnt = ipc_parse_netlink_neigh_buf(buf, off, 8, "", now_ms, now_ms - 2000ULL, 300000ULL,
+                                      false, 100, out, 16, 0, &verify_ips, &done);
+    EXPECT(cnt == 0, "min_seen_ms prevents resurrecting pre-clear kernel neighbors");
+    EXPECT(sv_contains(&verify_ips, "192.168.124.10"), "pre-clear REACHABLE queued for live ARP verify");
+    sv_free(&verify_ips);
+    for (size_t i = 0; i < cnt; i++) ipc_device_free(out[i]);
+}
+#endif
+
 int main(void)
 {
     test_util_and_json();
@@ -802,6 +925,9 @@ int main(void)
     test_iface_ranking();
     test_tiandy_nvss_and_firmware_merge();
     test_dahua_switch_dhip_and_probes();
+#ifdef __linux__
+    test_linux_netlink_neighbor_staleness();
+#endif
 
     printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

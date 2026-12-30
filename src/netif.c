@@ -9,6 +9,9 @@
 #include <dirent.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/neighbour.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -1196,6 +1199,278 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
         }
     }
     return sent;
+}
+
+#ifdef __linux__
+size_t ipc_parse_netlink_neigh_buf(const void *buf, size_t len, unsigned int filter_ifidx,
+                                   const char *local_mac, uint64_t now_ms,
+                                   uint64_t min_seen_ms, uint64_t max_stale_age_ms,
+                                   bool include_stale, long clk_tck,
+                                   ipc_device_t **out_list, size_t max_out,
+                                   size_t cur_count, strvec_t *stale_ips_out,
+                                   bool *done_out)
+{
+    if (!buf || len == 0) return cur_count;
+    if (clk_tck <= 0) clk_tck = 100;
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t rem = len;
+    size_t count = cur_count;
+
+    while (rem >= sizeof(struct nlmsghdr)) {
+        struct nlmsghdr nh;
+        memcpy(&nh, p, sizeof(nh));
+        if (nh.nlmsg_len < sizeof(struct nlmsghdr) || nh.nlmsg_len > rem) break;
+        if (nh.nlmsg_type == NLMSG_DONE || nh.nlmsg_type == NLMSG_ERROR) {
+            if (done_out) *done_out = true;
+            break;
+        }
+        if (!(nh.nlmsg_flags & NLM_F_MULTI)) {
+            if (done_out) *done_out = true;
+        }
+        if (nh.nlmsg_type == RTM_NEWNEIGH &&
+            nh.nlmsg_len >= (uint32_t)NLMSG_LENGTH(sizeof(struct ndmsg))) {
+            struct ndmsg ndm;
+            memcpy(&ndm, p + NLMSG_HDRLEN, sizeof(ndm));
+            if (ndm.ndm_family == AF_INET &&
+                (filter_ifidx == 0 || (unsigned int)ndm.ndm_ifindex == filter_ifidx)) {
+                uint16_t st = ndm.ndm_state;
+                bool is_live = (st & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)) != 0;
+                bool is_stale = (!is_live && (st & NUD_STALE) != 0);
+                if (is_live || is_stale) {
+                    bool has_ip = false, has_mac = false, has_ci = false;
+                    uint8_t ip_bytes[4] = {0}, mac_bytes[6] = {0};
+                    struct nda_cacheinfo ci;
+                    memset(&ci, 0, sizeof(ci));
+
+                    size_t attr_off = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct ndmsg));
+                    size_t msg_end = nh.nlmsg_len;
+                    while (attr_off + sizeof(struct rtattr) <= msg_end) {
+                        struct rtattr rta;
+                        memcpy(&rta, p + attr_off, sizeof(rta));
+                        if (rta.rta_len < sizeof(struct rtattr) || attr_off + rta.rta_len > msg_end) break;
+                        size_t hdr_len = RTA_LENGTH(0);
+                        if (rta.rta_len >= hdr_len) {
+                            const uint8_t *val = p + attr_off + hdr_len;
+                            size_t vlen = (size_t)rta.rta_len - hdr_len;
+                            if (rta.rta_type == NDA_DST && vlen >= 4) {
+                                memcpy(ip_bytes, val, 4);
+                                has_ip = true;
+                            } else if (rta.rta_type == NDA_LLADDR && vlen >= 6) {
+                                memcpy(mac_bytes, val, 6);
+                                has_mac = true;
+                            } else if (rta.rta_type == NDA_CACHEINFO && vlen >= sizeof(ci)) {
+                                memcpy(&ci, val, sizeof(ci));
+                                has_ci = true;
+                            }
+                        }
+                        size_t astep = RTA_ALIGN(rta.rta_len);
+                        if (astep == 0 || attr_off + astep > msg_end) break;
+                        attr_off += astep;
+                    }
+
+                    if (has_ip && has_mac) {
+                        uint32_t ip_n = 0;
+                        memcpy(&ip_n, ip_bytes, 4);
+                        uint32_t ip_u = ntohl(ip_n);
+                        bool bad_ip = (ip_u == 0 || ip_u == 0xFFFFFFFFU ||
+                                       (ip_u & 0xF0000000U) == 0xE0000000U);
+                        char mac[18], ip[46];
+                        ipc_format_mac_bytes(mac_bytes, mac);
+                        bool bad_mac = (!strcmp(mac, "00:00:00:00:00:00") ||
+                                        !strcmp(mac, "ff:ff:ff:ff:ff:ff") ||
+                                        (local_mac && *local_mac && !strcmp(mac, local_mac)));
+                        if (!bad_ip && !bad_mac) {
+                            ipc_u32_to_ipv4(ip_u, ip);
+                            if (is_stale && stale_ips_out) {
+                                sv_add_unique(stale_ips_out, ip);
+                            }
+
+                            uint64_t confirmed_ms = 0;
+                            if (has_ci && !(st & NUD_PERMANENT)) {
+                                confirmed_ms = ((uint64_t)ci.ndm_confirmed * 1000ULL) / (uint64_t)clk_tck;
+                            }
+                            uint64_t seen_ms = (confirmed_ms < now_ms) ? (now_ms - confirmed_ms) : now_ms;
+
+                            bool emit = false;
+                            if (is_live) {
+                                if (min_seen_ms == 0 || (st & NUD_PERMANENT) || seen_ms >= min_seen_ms) {
+                                    emit = true;
+                                } else if (stale_ips_out) {
+                                    /* Pre-clear REACHABLE entry: don't blindly resurrect, re-verify live via ARP */
+                                    sv_add_unique(stale_ips_out, ip);
+                                }
+                            } else if (is_stale && include_stale) {
+                                if (max_stale_age_ms == 0) {
+                                    /* Conflict-avoidance mode (route.c): list all cached entries */
+                                    emit = true;
+                                } else if (has_ci && confirmed_ms <= max_stale_age_ms &&
+                                           (min_seen_ms == 0 || seen_ms >= min_seen_ms)) {
+                                    emit = true;
+                                }
+                            }
+
+                            if (emit && out_list && count < max_out) {
+                                ipc_device_t *d = ipc_device_new("arp", ip, seen_ms);
+                                if (d) {
+                                    ipc_strlcpy(d->ip, ip, sizeof(d->ip));
+                                    ipc_strlcpy(d->mac, mac, sizeof(d->mac));
+                                    out_list[count++] = d;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        size_t step = NLMSG_ALIGN(nh.nlmsg_len);
+        if (step == 0 || step > rem) break;
+        p += step;
+        rem -= step;
+    }
+    return count;
+}
+
+static bool read_linux_netlink_neighbors(const char *iface_name, const char *local_mac,
+                                         ipc_device_t **out_list, size_t max_out,
+                                         uint64_t now_ms, uint64_t min_seen_ms,
+                                         uint64_t max_stale_age_ms, bool include_stale,
+                                         strvec_t *stale_ips_out, size_t *count_out)
+{
+    if (count_out) *count_out = 0;
+    unsigned int filter_ifidx = 0;
+    if (iface_name && *iface_name) {
+        filter_ifidx = if_nametoindex(iface_name);
+        if (filter_ifidx == 0) return false;
+    }
+
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (fd < 0) return false;
+    ipc_sock_set_cloexec(fd);
+
+    struct sockaddr_nl sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nl_family = AF_NETLINK;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    struct {
+        struct nlmsghdr nh;
+        struct ndmsg    ndm;
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ndmsg));
+    req.nh.nlmsg_type  = RTM_GETNEIGH;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nh.nlmsg_seq   = 1;
+    req.ndm.ndm_family = AF_INET;
+    if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+        close(fd);
+        return false;
+    }
+
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+
+    uint64_t buf[2048]; /* 16 KB, 8-byte aligned */
+    size_t count = 0;
+    bool done = false;
+    uint64_t deadline = ipc_mono_ms() + 350;
+
+    while (!done) {
+        uint64_t cur = ipc_mono_ms();
+        if (cur >= deadline) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, (int)(deadline - cur));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) break;
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        count = ipc_parse_netlink_neigh_buf(buf, (size_t)n, filter_ifidx, local_mac,
+                                            now_ms, min_seen_ms, max_stale_age_ms,
+                                            include_stale, hz, out_list, max_out,
+                                            count, stale_ips_out, &done);
+    }
+
+    close(fd);
+    if (count_out) *count_out = count;
+    return true;
+}
+#endif /* __linux__ */
+
+size_t ipc_send_arp_verify(ipc_sock_t l2_fd, const ipc_iface_t *iface,
+                           const strvec_t *target_ips)
+{
+#ifndef __linux__
+    (void)l2_fd; (void)iface; (void)target_ips;
+    return 0;
+#else
+    if (!IPC_SOCK_VALID(l2_fd) || !iface || !target_ips || target_ips->count == 0) return 0;
+    if (!iface->address[0] || !iface->netmask[0] || strlen(iface->mac) != 17) return 0;
+
+    uint32_t local_u = 0, mask_u = 0;
+    if (!ipc_parse_ipv4_u32(iface->address, &local_u) ||
+        !ipc_parse_ipv4_u32(iface->netmask, &mask_u) || mask_u == 0) {
+        return 0;
+    }
+
+    uint8_t mac[6];
+    unsigned m0, m1, m2, m3, m4, m5;
+    if (sscanf(iface->mac, "%x:%x:%x:%x:%x:%x", &m0, &m1, &m2, &m3, &m4, &m5) != 6) return 0;
+    mac[0] = (uint8_t)m0; mac[1] = (uint8_t)m1; mac[2] = (uint8_t)m2;
+    mac[3] = (uint8_t)m3; mac[4] = (uint8_t)m4; mac[5] = (uint8_t)m5;
+
+    uint8_t frame[42];
+    memset(frame, 0, sizeof(frame));
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, mac, 6);
+    frame[12] = 0x08; frame[13] = 0x06;
+    frame[14] = 0x00; frame[15] = 0x01;
+    frame[16] = 0x08; frame[17] = 0x00;
+    frame[18] = 6;    frame[19] = 4;
+    frame[20] = 0x00; frame[21] = 0x01;
+    memcpy(frame + 22, mac, 6);
+    uint32_t spa_n = htonl(local_u);
+    memcpy(frame + 28, &spa_n, 4);
+
+    size_t sent = 0;
+    size_t limit = target_ips->count > 128 ? 128 : target_ips->count;
+    for (size_t i = 0; i < limit; i++) {
+        uint32_t tip_u = 0;
+        if (!ipc_parse_ipv4_u32(target_ips->items[i], &tip_u)) continue;
+        if (tip_u == local_u) continue;
+        if ((tip_u & mask_u) != (local_u & mask_u)) continue;
+        uint32_t tpa_n = htonl(tip_u);
+        memcpy(frame + 38, &tpa_n, 4);
+        if (send(l2_fd, frame, sizeof(frame), 0) >= 0) sent++;
+    }
+    return sent;
+#endif
+}
+
+size_t ipc_read_kernel_neighbors(const char *iface_name, const char *local_mac,
+                                 ipc_device_t **out_list, size_t max_out,
+                                 uint64_t now_ms, uint64_t min_seen_ms,
+                                 uint64_t max_stale_age_ms, bool include_stale,
+                                 strvec_t *stale_ips_out)
+{
+#ifdef __linux__
+    size_t nl_cnt = 0;
+    if (read_linux_netlink_neighbors(iface_name, local_mac, out_list, max_out,
+                                     now_ms, min_seen_ms, max_stale_age_ms,
+                                     include_stale, stale_ips_out, &nl_cnt)) {
+        return nl_cnt;
+    }
+    /* Fallback to /proc/net/arp only when Netlink is unavailable and stale entries are permitted */
+    if (!include_stale) return 0;
+#else
+    (void)min_seen_ms; (void)max_stale_age_ms; (void)include_stale; (void)stale_ips_out;
+#endif
+    return ipc_read_proc_arp(iface_name, local_mac, out_list, max_out, now_ms);
 }
 
 size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
