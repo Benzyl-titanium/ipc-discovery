@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.3.8-c"
+#define IPC_VERSION              "1.4.0-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
