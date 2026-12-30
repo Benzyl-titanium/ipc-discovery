@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.4.0-c"
+#define IPC_VERSION              "1.4.1-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -220,6 +220,8 @@ typedef struct {
     size_t  dvrip_len;
     uint8_t dhip[128];
     size_t  dhip_len;
+    uint8_t dhip_bcast[128];
+    size_t  dhip_bcast_len;
     uint8_t xiongmai[20];
     size_t  xiongmai_len;
     uint8_t tiandy[64];
@@ -366,6 +368,10 @@ bool   temp_route_setup(temp_route_mgr_t *mgr, strvec_t *warnings, char *err, si
 void   temp_route_cleanup(temp_route_mgr_t *mgr);
 void   temp_route_free(temp_route_mgr_t *mgr);
 void   temp_route_cleanup_all_active(void);
+bool   ipc_arp_sweep_targets(const char *iface_name, const strvec_t *sender_ips,
+                             const char *sender_mac_hex, const strvec_t *targets,
+                             volatile int *cancel_flag,
+                             ipc_device_t **out_list, size_t max_out, size_t *out_count);
 
 /* ---------- probe.c ---------- */
 bool   ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz);
@@ -387,6 +393,8 @@ size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                                    const strvec_t *targets, size_t start_idx, size_t batch_len,
                                    const char *local_ip, const strvec_t *skip_ips,
+                                   const ipc_sock_t *l3_udp_fds, const strvec_t *l3_udp_ips,
+                                   size_t l3_udp_cnt,
                                    const ipc_config_t *cfg, strvec_t *warnings);
 size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_ip,
                                  const strvec_t *skip_ips, const int *ports, size_t nports,

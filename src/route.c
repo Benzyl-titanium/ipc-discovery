@@ -696,3 +696,206 @@ void temp_route_free(temp_route_mgr_t *mgr)
     sv_free(&mgr->temp_ips);
     sv_free(&mgr->applied_items);
 }
+
+/* ---------------- Fast Raw L2 ARP Sweep (Same-Wire L3 Scan) ---------------- */
+
+#ifdef __linux__
+static void arp_sweep_drain(int fd, const uint8_t local_mac[6],
+                            const uint32_t *t_ips, bool *seen, size_t valid_n,
+                            uint64_t wait_ms, volatile int *cancel_flag,
+                            ipc_device_t **out_list, size_t max_out, size_t *found)
+{
+    uint64_t deadline = ipc_mono_ms() + wait_ms;
+    uint8_t rbuf[512];
+    for (;;) {
+        if (cancel_flag && *cancel_flag) break;
+        uint64_t now = ipc_mono_ms();
+        if (now >= deadline) break;
+        int rem = (int)(deadline - now);
+        if (rem > 50) rem = 50;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, rem);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+
+        for (int k = 0; k < 64; k++) {
+            struct sockaddr_ll from;
+            socklen_t flen = sizeof(from);
+            ssize_t rn = recvfrom(fd, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from, &flen);
+            if (rn < 0) break;
+            if (from.sll_pkttype == PACKET_OUTGOING) continue;
+            if (rn < 42) continue;
+            uint16_t etype = (uint16_t)((rbuf[12] << 8) | rbuf[13]);
+            size_t off = 14;
+            if (etype == 0x8100 || etype == 0x88A8) {
+                if (rn < 46) continue;
+                etype = (uint16_t)((rbuf[16] << 8) | rbuf[17]);
+                off = 18;
+            }
+            if (etype != 0x0806 || (size_t)rn < off + 28) continue;
+            const uint8_t *arp = rbuf + off;
+            uint16_t htype = (uint16_t)((arp[0] << 8) | arp[1]);
+            uint16_t ptype = (uint16_t)((arp[2] << 8) | arp[3]);
+            uint16_t op    = (uint16_t)((arp[6] << 8) | arp[7]);
+            if (htype != 1 || ptype != 0x0800 || arp[4] != 6 || arp[5] != 4 || op != 2) continue;
+            if (memcmp(arp + 8, local_mac, 6) == 0) continue;
+            bool all0 = true, allf = true;
+            for (int b = 0; b < 6; b++) {
+                if (arp[8 + b] != 0x00) all0 = false;
+                if (arp[8 + b] != 0xFF) allf = false;
+            }
+            if (all0 || allf) continue;
+
+            uint32_t sip_n = 0;
+            memcpy(&sip_n, arp + 14, 4);
+            uint32_t sip = ntohl(sip_n);
+            for (size_t i = 0; i < valid_n; i++) {
+                if (t_ips[i] == sip) {
+                    if (!seen[i] && *found < max_out) {
+                        seen[i] = true;
+                        char ip_str[46], mac_str[18];
+                        ipc_u32_to_ipv4(sip, ip_str);
+                        ipc_format_mac_bytes(arp + 8, mac_str);
+                        ipc_device_t *dev = ipc_device_new("arp", ip_str, ipc_now_ms());
+                        if (dev) {
+                            ipc_strlcpy(dev->ip, ip_str, sizeof(dev->ip));
+                            ipc_strlcpy(dev->mac, mac_str, sizeof(dev->mac));
+                            out_list[(*found)++] = dev;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+#endif
+
+bool ipc_arp_sweep_targets(const char *iface_name, const strvec_t *sender_ips,
+                           const char *sender_mac_hex, const strvec_t *targets,
+                           volatile int *cancel_flag,
+                           ipc_device_t **out_list, size_t max_out, size_t *out_count)
+{
+    if (out_count) *out_count = 0;
+#ifndef __linux__
+    (void)iface_name; (void)sender_ips; (void)sender_mac_hex;
+    (void)targets; (void)cancel_flag; (void)out_list; (void)max_out;
+    return false;
+#else
+    if (!iface_name || !*iface_name || !sender_mac_hex || strlen(sender_mac_hex) != 17 ||
+        !targets || targets->count == 0 || !out_list || max_out == 0) {
+        return false;
+    }
+
+    uint8_t mac[6];
+    unsigned m0, m1, m2, m3, m4, m5;
+    if (sscanf(sender_mac_hex, "%x:%x:%x:%x:%x:%x", &m0, &m1, &m2, &m3, &m4, &m5) != 6) {
+        return false;
+    }
+    mac[0] = (uint8_t)m0; mac[1] = (uint8_t)m1; mac[2] = (uint8_t)m2;
+    mac[3] = (uint8_t)m3; mac[4] = (uint8_t)m4; mac[5] = (uint8_t)m5;
+
+    unsigned int ifidx = if_nametoindex(iface_name);
+    if (ifidx == 0) return false;
+
+    int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+    if (fd < 0) return false;
+
+    int rbuf_sz = 256 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf_sz, sizeof(rbuf_sz));
+
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ARP);
+    sll.sll_ifindex = (int)ifidx;
+    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) != 0) {
+        close(fd);
+        return false;
+    }
+    ipc_sock_set_nonblock(fd);
+    ipc_sock_set_cloexec(fd);
+
+    size_t n = targets->count;
+    if (n > MAX_L3_TARGET_IPS) n = MAX_L3_TARGET_IPS;
+    uint32_t *t_ips = calloc(n, sizeof(uint32_t));
+    bool *seen = calloc(n, sizeof(bool));
+    if (!t_ips || !seen) {
+        free(t_ips);
+        free(seen);
+        close(fd);
+        return false;
+    }
+    size_t valid_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t ip_u = 0;
+        if (!ipc_parse_ipv4_u32(targets->items[i], &ip_u)) continue;
+        if (sender_ips && sv_contains(sender_ips, targets->items[i])) continue;
+        t_ips[valid_n++] = ip_u;
+    }
+
+    uint32_t s_ips[32];
+    size_t s_cnt = 0;
+    if (sender_ips) {
+        for (size_t i = 0; i < sender_ips->count && s_cnt < 32; i++) {
+            uint32_t su = 0;
+            if (ipc_parse_ipv4_u32(sender_ips->items[i], &su)) s_ips[s_cnt++] = su;
+        }
+    }
+
+    size_t found = 0;
+    uint8_t frame[42];
+    memset(frame, 0, sizeof(frame));
+    memset(frame, 0xFF, 6);
+    memcpy(frame + 6, mac, 6);
+    frame[12] = 0x08; frame[13] = 0x06;
+    frame[14] = 0x00; frame[15] = 0x01; /* HTYPE=Ethernet */
+    frame[16] = 0x08; frame[17] = 0x00; /* PTYPE=IPv4 */
+    frame[18] = 6;    frame[19] = 4;    /* HLEN=6, PLEN=4 */
+    frame[20] = 0x00; frame[21] = 0x01; /* OP=REQUEST */
+    memcpy(frame + 22, mac, 6);
+
+    for (int pass = 0; pass < 2; pass++) {
+        if (cancel_flag && *cancel_flag) break;
+        size_t sent_in_batch = 0;
+        for (size_t i = 0; i < valid_n; i++) {
+            if (cancel_flag && *cancel_flag) break;
+            if (seen[i]) continue;
+            uint32_t spa = 0;
+            for (size_t s = 0; s < s_cnt; s++) {
+                if ((s_ips[s] & 0xFFFFFF00U) == (t_ips[i] & 0xFFFFFF00U)) { spa = s_ips[s]; break; }
+            }
+            if (spa == 0) {
+                for (size_t s = 0; s < s_cnt; s++) {
+                    if ((s_ips[s] & 0xFFFFFC00U) == (t_ips[i] & 0xFFFFFC00U)) { spa = s_ips[s]; break; }
+                }
+            }
+            if (spa == 0 && s_cnt > 0) spa = s_ips[0];
+
+            uint32_t spa_n = htonl(spa);
+            uint32_t tpa_n = htonl(t_ips[i]);
+            memcpy(frame + 28, &spa_n, 4);
+            memset(frame + 32, 0, 6);
+            memcpy(frame + 38, &tpa_n, 4);
+            (void)send(fd, frame, sizeof(frame), 0);
+            sent_in_batch++;
+            if (sent_in_batch >= 24) {
+                sent_in_batch = 0;
+                arp_sweep_drain(fd, mac, t_ips, seen, valid_n, 10,
+                                cancel_flag, out_list, max_out, &found);
+            }
+        }
+        arp_sweep_drain(fd, mac, t_ips, seen, valid_n, (pass == 0) ? 150 : 220,
+                        cancel_flag, out_list, max_out, &found);
+    }
+
+    free(t_ips);
+    free(seen);
+    close(fd);
+    if (out_count) *out_count = found;
+    return true;
+#endif
+}

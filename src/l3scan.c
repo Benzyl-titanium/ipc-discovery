@@ -161,9 +161,36 @@ void ipc_extract_subnet_broadcasts(const char *spec, strvec_t *bcasts_out)
 
 /* ---------------- L3 Unicast UDP Batch Probing ---------------- */
 
+static ipc_sock_t pick_l3_temp_fd(const char *target_ip,
+                                  const ipc_sock_t *l3_fds, const strvec_t *l3_ips,
+                                  size_t l3_fd_cnt)
+{
+    if (!l3_fds || !l3_ips || l3_fd_cnt == 0 || !target_ip) return IPC_INVALID_SOCK;
+    uint32_t tu = 0;
+    if (!ipc_parse_ipv4_u32(target_ip, &tu)) return IPC_INVALID_SOCK;
+    size_t n = l3_fd_cnt < l3_ips->count ? l3_fd_cnt : l3_ips->count;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t su = 0;
+        if (IPC_SOCK_VALID(l3_fds[i]) && ipc_parse_ipv4_u32(l3_ips->items[i], &su) &&
+            (tu & 0xFFFFFF00U) == (su & 0xFFFFFF00U)) {
+            return l3_fds[i];
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint32_t su = 0;
+        if (IPC_SOCK_VALID(l3_fds[i]) && ipc_parse_ipv4_u32(l3_ips->items[i], &su) &&
+            (tu & 0xFFFFFC00U) == (su & 0xFFFFFC00U)) {
+            return l3_fds[i];
+        }
+    }
+    return IPC_INVALID_SOCK;
+}
+
 uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                                    const strvec_t *targets, size_t start_idx, size_t batch_len,
                                    const char *local_ip, const strvec_t *skip_ips,
+                                   const ipc_sock_t *l3_udp_fds, const strvec_t *l3_udp_ips,
+                                   size_t l3_udp_cnt,
                                    const ipc_config_t *cfg, strvec_t *warnings)
 {
     uint64_t sent = 0;
@@ -177,33 +204,50 @@ uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_
         if (local_ip && !strcmp(ip, local_ip)) continue;
         if (skip_ips && sv_contains(skip_ips, ip)) continue;
 
-        if (IPC_SOCK_VALID(socks->onvif_fd)) {
-            sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->onvif, probes->onvif_len,
+        ipc_sock_t tfd = pick_l3_temp_fd(ip, l3_udp_fds, l3_udp_ips, l3_udp_cnt);
+        ipc_sock_t onvif_s = IPC_SOCK_VALID(tfd) ? (cfg->no_onvif ? IPC_INVALID_SOCK : tfd) : socks->onvif_fd;
+        ipc_sock_t sadp_s  = IPC_SOCK_VALID(tfd) ? (cfg->no_sadp  ? IPC_INVALID_SOCK : tfd) : socks->sadp_fd;
+        ipc_sock_t dvrip_s = IPC_SOCK_VALID(tfd) ? (cfg->no_dahua ? IPC_INVALID_SOCK : tfd) : socks->dvrip_fd;
+        ipc_sock_t dhip_s  = IPC_SOCK_VALID(tfd) ? (cfg->no_dahua ? IPC_INVALID_SOCK : tfd) : dhip_fd;
+        ipc_sock_t xm_s    = IPC_SOCK_VALID(tfd) ? (cfg->no_xiongmai ? IPC_INVALID_SOCK : tfd) : socks->xiongmai_fd;
+        ipc_sock_t td_s    = IPC_SOCK_VALID(tfd) ? (cfg->no_tiandy ? IPC_INVALID_SOCK : tfd) : socks->tiandy_fd;
+        ipc_sock_t escp_s  = IPC_SOCK_VALID(tfd) ? tfd : socks->escp_fd;
+
+        if (IPC_SOCK_VALID(onvif_s)) {
+            sent += (uint64_t)ipc_sendto_nb(onvif_s, probes->onvif, probes->onvif_len,
                                             ip, WS_DISCOVERY_PORT, "L3 ONVIF unicast", warnings);
             if (!cfg->no_uniview) {
-                sent += (uint64_t)ipc_sendto_nb(socks->onvif_fd, probes->uniview, probes->uniview_len,
+                sent += (uint64_t)ipc_sendto_nb(onvif_s, probes->uniview, probes->uniview_len,
                                                 ip, WS_DISCOVERY_PORT, "L3 Uniview unicast", warnings);
             }
         }
-        if (IPC_SOCK_VALID(socks->sadp_fd)) {
-            sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp_unicast, probes->sadp_unicast_len,
+        if (IPC_SOCK_VALID(sadp_s)) {
+            sent += (uint64_t)ipc_sendto_nb(sadp_s, probes->sadp_unicast, probes->sadp_unicast_len,
                                             ip, SADP_PORT, "L3 SADP unicast", warnings);
-            sent += (uint64_t)ipc_sendto_nb(socks->sadp_fd, probes->sadp, probes->sadp_len,
+            sent += (uint64_t)ipc_sendto_nb(sadp_s, probes->sadp, probes->sadp_len,
                                             ip, SADP_PORT, "L3 SADP unicast", warnings);
         }
-        if (IPC_SOCK_VALID(socks->dvrip_fd)) {
-            sent += (uint64_t)ipc_sendto_nb(socks->dvrip_fd, probes->dvrip, probes->dvrip_len,
+        if (IPC_SOCK_VALID(dvrip_s)) {
+            sent += (uint64_t)ipc_sendto_nb(dvrip_s, probes->dvrip, probes->dvrip_len,
                                             ip, DAHUA_DVRIP_PORT, "L3 Dahua DVRIP unicast", warnings);
         }
-        if (IPC_SOCK_VALID(dhip_fd)) {
-            sent += (uint64_t)ipc_sendto_nb(dhip_fd, probes->dhip, probes->dhip_len,
+        if (IPC_SOCK_VALID(dhip_s)) {
+            sent += (uint64_t)ipc_sendto_nb(dhip_s, probes->dhip, probes->dhip_len,
                                             ip, 37810, "L3 Dahua DHIP unicast", warnings);
         }
-        if (IPC_SOCK_VALID(socks->tiandy_fd) && probes->tiandy_len > 0) {
-            sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+        if (IPC_SOCK_VALID(xm_s)) {
+            sent += (uint64_t)ipc_sendto_nb(xm_s, probes->xiongmai, probes->xiongmai_len,
+                                            ip, XIONGMAI_PORT, "L3 Xiongmai unicast", warnings);
+        }
+        if (IPC_SOCK_VALID(td_s) && probes->tiandy_len > 0) {
+            sent += (uint64_t)ipc_sendto_nb(td_s, probes->tiandy, probes->tiandy_len,
                                             ip, TIANDY_NVSS_PORT, "L3 Tiandy NVSS unicast", warnings);
-            sent += (uint64_t)ipc_sendto_nb(socks->tiandy_fd, probes->tiandy, probes->tiandy_len,
+            sent += (uint64_t)ipc_sendto_nb(td_s, probes->tiandy, probes->tiandy_len,
                                             ip, TIANDY_NVSS_PORT_ALT, "L3 Tiandy NVSS unicast", warnings);
+        }
+        if (IPC_SOCK_VALID(escp_s) && probes->escp_len > 0) {
+            sent += (uint64_t)ipc_sendto_nb(escp_s, probes->escp, probes->escp_len,
+                                            ip, TPLINK_ESCP_PORT, "L3 TP-Link ESCP unicast", warnings);
         }
     }
     return sent;

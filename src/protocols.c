@@ -390,6 +390,35 @@ void ipc_parse_onvif_scopes(const char *scope_text, strvec_t *raw_out, ipc_devic
 
 /* ---------------- Dahua DVRIP Parser ---------------- */
 
+static bool is_dahua_switch_device(const char *dcls, const char *dtype, const char *name)
+{
+    if (dcls && *dcls) {
+        if (!strcasecmp(dcls, "TS") || !strcasecmp(dcls, "SW") ||
+            ipc_strcasestr(dcls, "switch")) {
+            return true;
+        }
+    }
+    if (dtype && *dtype) {
+        if (!strncasecmp(dtype, "DH-IS", 5) || !strncasecmp(dtype, "DH-CS", 5) ||
+            !strncasecmp(dtype, "DH-PFS", 6) || !strncasecmp(dtype, "DH-SG", 5) ||
+            !strncasecmp(dtype, "DH-S", 4) ||
+            !strncasecmp(dtype, "PFS3", 4) || !strncasecmp(dtype, "PFS4", 4) ||
+            !strncasecmp(dtype, "CS4", 3) || !strncasecmp(dtype, "IS4", 3) ||
+            !strncasecmp(dtype, "IS5", 3) || !strncasecmp(dtype, "SG1", 3) ||
+            !strncasecmp(dtype, "SG2", 3) ||
+            ipc_strcasestr(dtype, "switch")) {
+            return true;
+        }
+    }
+    if (name && *name) {
+        if (!strcasecmp(name, "SWITCH") || ipc_strcasestr(name, "switch") ||
+            strstr(name, "交换机")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool find_mac_in_bytes(const uint8_t *buf, size_t len, size_t *pos_out, char mac_out[18])
 {
     if (len < 17) return false;
@@ -501,6 +530,10 @@ static size_t parse_dahua_dvrip(const uint8_t *payload, size_t len, const char *
         if (cport > 0) dev->command_port = cport;
     }
     if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+    if (is_dahua_switch_device(NULL, dev->model, dev->name)) {
+        sv_free(&dev->protocols);
+        sv_add_unique(&dev->protocols, "dahua-switch");
+    }
 
     out_list[0] = dev;
     return 1;
@@ -547,7 +580,13 @@ static size_t parse_dahua_dhip(const uint8_t *payload, size_t len, const char *s
     const char *serial = jval_str(jval_get(info, "SerialNo"), "");
     if (!resolved_ip[0] && !mac[0] && !serial[0]) { json_free(root); return 0; }
 
-    ipc_device_t *dev = ipc_device_new("dahua-dhip", source_ip, now_ms);
+    const char *dcls = jval_str(jval_get(info, "DeviceClass"), "");
+    const char *dtype = jval_str(jval_get(info, "DeviceType"), NULL);
+    if (!dtype || !*dtype) dtype = dcls;
+    const char *mname = jval_str(jval_get(info, "MachineName"), "");
+    const char *proto_name = is_dahua_switch_device(dcls, dtype, mname) ? "dahua-switch" : "dahua-dhip";
+
+    ipc_device_t *dev = ipc_device_new(proto_name, source_ip, now_ms);
     if (!dev) { json_free(root); return 0; }
 
     ipc_strlcpy(dev->ip, resolved_ip, sizeof(dev->ip));
@@ -557,10 +596,8 @@ static size_t parse_dahua_dhip(const uint8_t *payload, size_t len, const char *s
     ipc_strlcpy(dev->manufacturer, (mfg && *mfg) ? mfg : "Dahua", sizeof(dev->manufacturer));
     ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
 
-    const char *dtype = jval_str(jval_get(info, "DeviceType"), NULL);
-    if (!dtype || !*dtype) dtype = jval_str(jval_get(info, "DeviceClass"), "");
     ipc_strlcpy(dev->model, dtype, sizeof(dev->model));
-    ipc_strlcpy(dev->name, jval_str(jval_get(info, "MachineName"), ""), sizeof(dev->name));
+    ipc_strlcpy(dev->name, mname, sizeof(dev->name));
     ipc_strlcpy(dev->serial, serial, sizeof(dev->serial));
     ipc_strlcpy(dev->firmware, jval_str(jval_get(info, "Version"), ""), sizeof(dev->firmware));
     const char *devid = jval_str(jval_get(info, "DeviceID"), "");
@@ -576,13 +613,14 @@ static size_t parse_dahua_dhip(const uint8_t *payload, size_t len, const char *s
     if (ok && cp > 0) dev->command_port = cp;
     int vs = jval_as_int(jval_get(info, "VideoInputChannels"), -1, &ok);
     if (ok && vs >= 0) dev->video_sources = vs;
+    int init_v = jval_as_int(jval_get(info, "Init"), -1, &ok);
+    if (ok && init_v >= 0) dev->activated = ((init_v & 1) == 0) ? 1 : 0;
 
     bool dhcp_pres = false;
     bool dhcp_v = jval_as_bool(jval_get(ipv4, "DhcpEnable"), false, &dhcp_pres);
     if (dhcp_pres) dev->dhcp = dhcp_v ? 1 : 0;
     ipc_strlcpy(dev->subnet_mask, jval_str(jval_get(ipv4, "SubnetMask"), ""), sizeof(dev->subnet_mask));
     ipc_strlcpy(dev->gateway, jval_str(jval_get(ipv4, "DefaultGateway"), ""), sizeof(dev->gateway));
-    const char *dcls = jval_str(jval_get(info, "DeviceClass"), "");
     if (dcls[0]) sv_add_unique(&dev->device_types, dcls);
 
     char *raw_copy = ipc_strndup(jtext, msg_len);
@@ -643,6 +681,10 @@ static size_t parse_sadp_xml(const char *xml, size_t len, const char *source_ip,
     char *raw = ipc_strndup(xml, len);
     if (raw) { ipc_extract_rtsp_urls(raw, &dev->rtsp_urls); free(raw); }
     if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+    if (is_dahua_switch_device(NULL, dev->model, dev->name)) {
+        sv_free(&dev->protocols);
+        sv_add_unique(&dev->protocols, "dahua-switch");
+    }
 
     out_list[0] = dev;
     return 1;

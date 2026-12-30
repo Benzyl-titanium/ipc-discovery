@@ -692,6 +692,104 @@ static void test_tiandy_nvss_and_firmware_merge(void)
     ipc_cache_free(&hcache);
 }
 
+static void test_dahua_switch_dhip_and_probes(void)
+{
+    ipc_device_t *list[4] = {0};
+
+    /* 1. Real Dahua DH-IS4100 managed switch DHIP reply */
+    const char *sw_json =
+        "{\"mac\":\"8c:e9:b4:11:22:33\",\"method\":\"client.notifyDevInfo\",\"params\":{\"deviceInfo\":{"
+        "\"MachineName\":\"SWITCH\",\"DeviceClass\":\"TS\",\"DeviceType\":\"DH-IS4100\","
+        "\"HttpPort\":80,\"Init\":2,\"SerialNo\":\"SW07711PAJ4A001\",\"Version\":\"1.000.0000001.1.R\","
+        "\"IPv4Address\":{\"DefaultGateway\":\"192.168.1.1\",\"IPAddress\":\"192.168.1.110\","
+        "\"SubnetMask\":\"255.255.255.0\",\"DhcpEnable\":false}}}}";
+    size_t slen = strlen(sw_json);
+    uint8_t pkt[512];
+    memset(pkt, 0, sizeof(pkt));
+    wr_le32(pkt + 0, DHIP_HEADER_SIZE);
+    memcpy(pkt + 4, "DHIP", 4);
+    wr_le32(pkt + 16, (uint32_t)slen);
+    wr_le32(pkt + 24, (uint32_t)slen);
+    wr_le32(pkt + 28, 0);
+    memcpy(pkt + DHIP_HEADER_SIZE, sw_json, slen);
+
+    uint64_t now_ms = ipc_now_ms();
+    size_t n = ipc_parse_udp_payload(pkt, DHIP_HEADER_SIZE + slen, "192.168.1.110", now_ms, list, 4);
+    EXPECT(n == 1, "parse Dahua DH-IS4100 switch DHIP");
+    if (n == 1) {
+        EXPECT_STREQ(list[0]->ip, "192.168.1.110", "Dahua switch IP");
+        EXPECT_STREQ(list[0]->mac, "8c:e9:b4:11:22:33", "Dahua switch MAC");
+        EXPECT_STREQ(list[0]->manufacturer, "Dahua", "Dahua switch manufacturer");
+        EXPECT_STREQ(list[0]->manufacturer_source, "protocol", "Dahua switch mfg source");
+        EXPECT_STREQ(list[0]->model, "DH-IS4100", "Dahua switch model");
+        EXPECT_STREQ(list[0]->name, "SWITCH", "Dahua switch name");
+        EXPECT_STREQ(list[0]->serial, "SW07711PAJ4A001", "Dahua switch serial");
+        EXPECT(list[0]->activated == 1 && list[0]->dhcp == 0, "Dahua switch Init=2 -> activated, DhcpEnable=false");
+        EXPECT(sv_contains(&list[0]->protocols, "dahua-switch"), "Dahua switch tagged as dahua-switch");
+        EXPECT(!sv_contains(&list[0]->protocols, "dahua-dhip"), "Dahua switch not tagged as dahua-dhip camera");
+        EXPECT(ipc_is_network_device_protocol("dahua-switch") && !ipc_is_active_camera_protocol("dahua-switch"),
+               "dahua-switch classified as network-device, not camera");
+
+        strvec_t hints;
+        sv_init(&hints);
+        ipc_build_rtsp_hints(list[0], &hints);
+        EXPECT(hints.count == 0, "Dahua switch produces no bogus RTSP hints");
+        sv_free(&hints);
+
+        ipc_cache_t cache;
+        ipc_cache_init(&cache, 60.0, 300.0, 16, "/nonexistent/oui.txt");
+        ipc_cache_observe(&cache, list[0]);
+        ipc_iface_t iface = {0};
+        ipc_strlcpy(iface.name, "br-lan", sizeof(iface.name));
+        ipc_strlcpy(iface.address, "192.168.124.253", sizeof(iface.address));
+        strvec_t warns;
+        sv_init(&warns);
+        strbuf_t sb;
+        sb_init(&sb);
+        ipc_build_result_json(&cache, &iface, &warns, NULL, NULL, 0, 0, 1,
+                              NULL, 0, NULL, NULL, -1, NULL, &sb);
+        EXPECT(strstr(sb.data, "\"classification\":\"network-device\"") != NULL,
+               "JSON classification is network-device");
+        EXPECT(strstr(sb.data, "\"netdev_count\":1") != NULL && strstr(sb.data, "\"camera_count\":0") != NULL,
+               "JSON counts netdev=1 camera=0");
+        sb_free(&sb);
+        sv_free(&warns);
+        ipc_cache_free(&cache);
+    }
+
+    /* 2. Uninitialized Dahua switch (Init=3 -> bit 0 set -> not activated) */
+    const char *sw_uninit =
+        "{\"mac\":\"8c:e9:b4:44:55:66\",\"method\":\"client.notifyDevInfo\",\"params\":{\"deviceInfo\":{"
+        "\"MachineName\":\"SW\",\"DeviceClass\":\"TS\",\"DeviceType\":\"DH-CS4010-8GT-110\","
+        "\"HttpPort\":80,\"Init\":3,\"IPv4Address\":{\"IPAddress\":\"192.168.1.111\"}}}}";
+    slen = strlen(sw_uninit);
+    memset(pkt, 0, sizeof(pkt));
+    wr_le32(pkt + 0, DHIP_HEADER_SIZE);
+    memcpy(pkt + 4, "DHIP", 4);
+    wr_le32(pkt + 16, (uint32_t)slen);
+    wr_le32(pkt + 24, (uint32_t)slen);
+    memcpy(pkt + DHIP_HEADER_SIZE, sw_uninit, slen);
+    n = ipc_parse_udp_payload(pkt, DHIP_HEADER_SIZE + slen, "192.168.1.111", 9601, list, 4);
+    EXPECT(n == 1, "parse uninitialized Dahua CS switch DHIP");
+    if (n == 1) {
+        EXPECT(sv_contains(&list[0]->protocols, "dahua-switch"), "DH-CS switch tagged as dahua-switch");
+        EXPECT(list[0]->activated == 0, "Dahua switch Init=3 -> activated == 0");
+        ipc_device_free(list[0]);
+    }
+
+    /* 3. Verify ipc_build_probes generates both uni=1 and uni=0 DHIP probes */
+    ipc_probes_t probes;
+    ipc_build_probes(&probes);
+    EXPECT(probes.dhip_len > DHIP_HEADER_SIZE && memcmp(probes.dhip + 4, "DHIP", 4) == 0,
+           "DHIP uni=1 probe built");
+    EXPECT(probes.dhip_bcast_len > DHIP_HEADER_SIZE && memcmp(probes.dhip_bcast + 4, "DHIP", 4) == 0,
+           "DHIP uni=0 broadcast probe built");
+    EXPECT(strstr((const char *)(probes.dhip + DHIP_HEADER_SIZE), "\"uni\" : 1") != NULL,
+           "DHIP probe has uni=1");
+    EXPECT(strstr((const char *)(probes.dhip_bcast + DHIP_HEADER_SIZE), "\"uni\" : 0") != NULL,
+           "DHIP bcast probe has uni=0");
+}
+
 int main(void)
 {
     test_util_and_json();
@@ -703,6 +801,7 @@ int main(void)
     test_dns_ptr_and_hostname_heuristics();
     test_iface_ranking();
     test_tiandy_nvss_and_firmware_merge();
+    test_dahua_switch_dhip_and_probes();
 
     printf("Unit test summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

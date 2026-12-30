@@ -338,6 +338,7 @@ bool ipc_is_network_device_protocol(const char *proto)
     static const char *const netdev[] = {
         "tplink-escp",
         "tplink-switch-http",
+        "dahua-switch",
         "switch-http",
         "lldp",
         NULL

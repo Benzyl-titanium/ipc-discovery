@@ -1025,6 +1025,16 @@ void ipc_build_probes(ipc_probes_t *p)
     memcpy(p->dhip + DHIP_HEADER_SIZE, dhip_body, blen);
     p->dhip_len = DHIP_HEADER_SIZE + blen;
 
+    const char *dhip_bcast_body = "{ \"method\" : \"DHDiscover.search\", \"params\" : { \"mac\" : \"\", \"uni\" : 0 } }\n";
+    uint32_t bblen = (uint32_t)strlen(dhip_bcast_body);
+    memset(p->dhip_bcast, 0, sizeof(p->dhip_bcast));
+    write_le32(p->dhip_bcast + 0, DHIP_HEADER_SIZE);
+    memcpy(p->dhip_bcast + 4, "DHIP", 4);
+    write_le32(p->dhip_bcast + 16, bblen);
+    write_le32(p->dhip_bcast + 24, bblen);
+    memcpy(p->dhip_bcast + DHIP_HEADER_SIZE, dhip_bcast_body, bblen);
+    p->dhip_bcast_len = DHIP_HEADER_SIZE + bblen;
+
     /* Xiongmai / NetSurveillance IPSEARCH_REQ (20-byte header, msg_id=0x05fa=1530) */
     static const uint8_t xm_bytes[20] = {
         0xff,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
@@ -1173,6 +1183,16 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
         for (int r = 0; r < dhip_ep[i].repeat; r++) {
             sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip, probes->dhip_len,
                                             DAHUA_DHIP_GROUP, dhip_ep[i].dst_port, "Dahua DHIP multicast", warnings);
+        }
+        if (dhip_ep[i].dst_port == 37810) {
+            if (probes->dhip_bcast_len > 0) {
+                sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip_bcast, probes->dhip_bcast_len,
+                                                DAHUA_DHIP_GROUP, 37810, "Dahua DHIP multicast (uni=0)", warnings);
+                sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip_bcast, probes->dhip_bcast_len,
+                                                "255.255.255.255", 37810, "Dahua DHIP broadcast (uni=0)", warnings);
+            }
+            sent += (uint64_t)ipc_sendto_nb(socks->dhip_fds[i], probes->dhip, probes->dhip_len,
+                                            "255.255.255.255", 37810, "Dahua DHIP broadcast", warnings);
         }
     }
     return sent;

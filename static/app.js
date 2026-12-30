@@ -15,6 +15,7 @@
     'tiandy-nvss': { label: 'NVSS', cls: 'proto-tiandy' },
     'tplink-escp': { label: 'TP-ESCP', cls: 'proto-netdev' },
     'tplink-switch-http': { label: 'TP-Switch', cls: 'proto-netdev' },
+    'dahua-switch': { label: 'DH-Switch', cls: 'proto-netdev' },
     'switch-http': { label: 'Switch', cls: 'proto-netdev' },
     'lldp': { label: 'LLDP', cls: 'proto-netdev' },
     'arp': { label: 'ARP', cls: 'proto-l2' },
@@ -740,7 +741,7 @@
             ? el('span', { className: 'badge badge-netdev' }, '网络设备')
             : el('span', { className: 'badge badge-candidate' }, '二层候选'));
 
-      const detailCell = device.classification === 'camera'
+      const detailCell = (device.classification === 'camera' || device.classification === 'network-device')
         ? el('button', {
             type: 'button',
             className: 'btn-detail',

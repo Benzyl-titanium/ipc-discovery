@@ -354,6 +354,10 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
             struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
             inet_ntop(AF_INET6, &sin6->sin6_addr, src_ip, sizeof(src_ip));
         }
+        if (src_ip[0] && ((iface->address[0] && !strcmp(src_ip, iface->address)) ||
+                          (self_ips && sv_contains(self_ips, src_ip)))) {
+            continue;
+        }
         stats->datagrams_received++;
         ipc_device_t *parsed[16];
         size_t cnt = ipc_parse_udp_payload(pkt_buf, (size_t)n, src_ip, now_ms, parsed, 16);
@@ -384,6 +388,229 @@ static void absorb_proc_arp(const ipc_iface_t *iface, bool count_as_arp,
         if (count_as_arp) stats->arp_packets++;
         ipc_cache_observe(cache, arp_list[i]);
     }
+}
+
+/* ---------------- L3 Temp-IP UDP Socket Helpers ---------------- */
+
+#define MAX_L3_TEMP_SOCKS 8
+
+typedef struct {
+    ipc_sock_entry_t entries[MAX_L3_TEMP_SOCKS];
+    ipc_sock_t       fds[MAX_L3_TEMP_SOCKS];
+    strvec_t         ips;
+    strvec_t         bcasts;
+    size_t           count;
+} l3_temp_sockset_t;
+
+static void l3_temp_sockset_init(l3_temp_sockset_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    for (size_t i = 0; i < MAX_L3_TEMP_SOCKS; i++) {
+        s->entries[i].fd = IPC_INVALID_SOCK;
+        s->fds[i] = IPC_INVALID_SOCK;
+    }
+    sv_init(&s->ips);
+    sv_init(&s->bcasts);
+}
+
+static void l3_temp_sockset_close(l3_temp_sockset_t *s)
+{
+    for (size_t i = 0; i < s->count; i++) {
+        if (IPC_SOCK_VALID(s->fds[i])) {
+            ipc_close_sock(s->fds[i]);
+            s->fds[i] = IPC_INVALID_SOCK;
+            s->entries[i].fd = IPC_INVALID_SOCK;
+        }
+    }
+    s->count = 0;
+    sv_free(&s->ips);
+    sv_free(&s->bcasts);
+}
+
+static ipc_sock_t open_l3_temp_udp_socket(const char *iface_name, const char *temp_ip)
+{
+    if (!temp_ip || !*temp_ip) return IPC_INVALID_SOCK;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, temp_ip, &addr) != 1) return IPC_INVALID_SOCK;
+
+    ipc_sock_t fd = (ipc_sock_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (!IPC_SOCK_VALID(fd)) return IPC_INVALID_SOCK;
+    ipc_sock_disable_udp_connreset(fd);
+
+    int one = 1;
+    ipc_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    int buf_sz = 512 * 1024;
+    ipc_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    ipc_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+#if defined(SO_BINDTODEVICE) && !defined(_WIN32)
+    if (iface_name && *iface_name) {
+        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface_name, (socklen_t)(strlen(iface_name) + 1));
+    }
+#else
+    (void)iface_name;
+#endif
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &addr, sizeof(addr));
+#ifdef _WIN32
+    DWORD ttl = 1, loop = 0;
+#else
+    unsigned char ttl = 1, loop = 0;
+#endif
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    ipc_setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr = addr;
+    sa.sin_port = 0;
+    if (bind((SOCKET_CAST)fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        ipc_sleep_ms(30);
+        if (bind((SOCKET_CAST)fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            ipc_close_sock(fd);
+            return IPC_INVALID_SOCK;
+        }
+    }
+    ipc_sock_set_nonblock(fd);
+    ipc_sock_set_cloexec(fd);
+    return fd;
+}
+
+static void l3_temp_sockset_open(l3_temp_sockset_t *s, const char *iface_name,
+                                 const strvec_t *temp_ips, const char *subnet_spec)
+{
+    l3_temp_sockset_close(s);
+    if (!temp_ips || temp_ips->count == 0) return;
+    if (subnet_spec && *subnet_spec) ipc_extract_subnet_broadcasts(subnet_spec, &s->bcasts);
+    for (size_t i = 0; i < temp_ips->count && s->count < MAX_L3_TEMP_SOCKS; i++) {
+        ipc_sock_t fd = open_l3_temp_udp_socket(iface_name, temp_ips->items[i]);
+        if (!IPC_SOCK_VALID(fd)) continue;
+        size_t idx = s->count++;
+        s->fds[idx] = fd;
+        s->entries[idx].fd = fd;
+        snprintf(s->entries[idx].name, sizeof(s->entries[idx].name), "l3-temp-%zu", idx);
+        s->entries[idx].is_layer2 = false;
+        sv_add_unique(&s->ips, temp_ips->items[i]);
+    }
+}
+
+static uint64_t l3_temp_send_bcast_round(const l3_temp_sockset_t *s, const ipc_probes_t *probes,
+                                         const ipc_config_t *cfg, strvec_t *warnings)
+{
+    uint64_t sent = 0;
+    for (size_t i = 0; i < s->count; i++) {
+        ipc_sock_t fd = s->fds[i];
+        if (!IPC_SOCK_VALID(fd)) continue;
+        uint32_t su = 0;
+        bool has_su = (i < s->ips.count && ipc_parse_ipv4_u32(s->ips.items[i], &su));
+
+        /* Find matching directed subnet broadcast(s) for this temp IP */
+        const char *match_bcast = NULL;
+        for (size_t b = 0; b < s->bcasts.count; b++) {
+            uint32_t bu = 0;
+            if (has_su && ipc_parse_ipv4_u32(s->bcasts.items[b], &bu) &&
+                ((bu & 0xFFFFFF00U) == (su & 0xFFFFFF00U) ||
+                 (bu & 0xFFFFFC00U) == (su & 0xFFFFFC00U))) {
+                match_bcast = s->bcasts.items[b];
+                break;
+            }
+        }
+        if (!match_bcast && s->count == 1 && s->bcasts.count == 1) {
+            match_bcast = s->bcasts.items[0];
+        }
+
+        if (!cfg->no_onvif) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->onvif, probes->onvif_len,
+                                            WS_DISCOVERY_GROUP, WS_DISCOVERY_PORT,
+                                            "L3 temp ONVIF multicast", warnings);
+            if (!cfg->no_uniview) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->uniview, probes->uniview_len,
+                                                "255.255.255.255", WS_DISCOVERY_PORT,
+                                                "L3 temp Uniview broadcast", warnings);
+                if (match_bcast && !cfg->no_directed_broadcast) {
+                    sent += (uint64_t)ipc_sendto_nb(fd, probes->uniview, probes->uniview_len,
+                                                    match_bcast, WS_DISCOVERY_PORT,
+                                                    "L3 temp Uniview directed broadcast", warnings);
+                }
+            }
+        }
+        if (!cfg->no_sadp) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->sadp_unicast, probes->sadp_unicast_len,
+                                            WS_DISCOVERY_GROUP, SADP_PORT,
+                                            "L3 temp SADP multicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->sadp, probes->sadp_len,
+                                            WS_DISCOVERY_GROUP, SADP_PORT,
+                                            "L3 temp SADP multicast", warnings);
+        }
+        if (!cfg->no_dahua) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->dvrip, probes->dvrip_len,
+                                            "255.255.255.255", DAHUA_DVRIP_PORT,
+                                            "L3 temp DVRIP broadcast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip, probes->dhip_len,
+                                            DAHUA_DHIP_GROUP, 37810,
+                                            "L3 temp DHIP multicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip, probes->dhip_len,
+                                            "255.255.255.255", 37810,
+                                            "L3 temp DHIP broadcast", warnings);
+            if (probes->dhip_bcast_len > 0) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip_bcast, probes->dhip_bcast_len,
+                                                DAHUA_DHIP_GROUP, 37810,
+                                                "L3 temp DHIP multicast (uni=0)", warnings);
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip_bcast, probes->dhip_bcast_len,
+                                                "255.255.255.255", 37810,
+                                                "L3 temp DHIP broadcast (uni=0)", warnings);
+            }
+            if (match_bcast && !cfg->no_directed_broadcast) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->dvrip, probes->dvrip_len,
+                                                match_bcast, DAHUA_DVRIP_PORT,
+                                                "L3 temp DVRIP directed broadcast", warnings);
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip, probes->dhip_len,
+                                                match_bcast, 37810,
+                                                "L3 temp DHIP directed broadcast", warnings);
+                if (probes->dhip_bcast_len > 0) {
+                    sent += (uint64_t)ipc_sendto_nb(fd, probes->dhip_bcast, probes->dhip_bcast_len,
+                                                    match_bcast, 37810,
+                                                    "L3 temp DHIP directed broadcast (uni=0)", warnings);
+                }
+            }
+        }
+        if (!cfg->no_xiongmai) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->xiongmai, probes->xiongmai_len,
+                                            "255.255.255.255", XIONGMAI_PORT,
+                                            "L3 temp Xiongmai broadcast", warnings);
+            if (match_bcast && !cfg->no_directed_broadcast) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->xiongmai, probes->xiongmai_len,
+                                                match_bcast, XIONGMAI_PORT,
+                                                "L3 temp Xiongmai directed broadcast", warnings);
+            }
+        }
+        if (!cfg->no_tiandy && probes->tiandy_len > 0) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->tiandy, probes->tiandy_len,
+                                            TIANDY_NVSS_GROUP, TIANDY_NVSS_PORT,
+                                            "L3 temp Tiandy multicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->tiandy, probes->tiandy_len,
+                                            WS_DISCOVERY_GROUP, TIANDY_NVSS_PORT,
+                                            "L3 temp Tiandy multicast", warnings);
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->tiandy, probes->tiandy_len,
+                                            "255.255.255.255", TIANDY_NVSS_PORT,
+                                            "L3 temp Tiandy broadcast", warnings);
+            if (match_bcast && !cfg->no_directed_broadcast) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->tiandy, probes->tiandy_len,
+                                                match_bcast, TIANDY_NVSS_PORT,
+                                                "L3 temp Tiandy directed broadcast", warnings);
+            }
+        }
+        if (probes->escp_len > 0) {
+            sent += (uint64_t)ipc_sendto_nb(fd, probes->escp, probes->escp_len,
+                                            "255.255.255.255", TPLINK_ESCP_PORT,
+                                            "L3 temp ESCP broadcast", warnings);
+            if (match_bcast && !cfg->no_directed_broadcast) {
+                sent += (uint64_t)ipc_sendto_nb(fd, probes->escp, probes->escp_len,
+                                                match_bcast, TPLINK_ESCP_PORT,
+                                                "L3 temp ESCP directed broadcast", warnings);
+            }
+        }
+    }
+    return sent;
 }
 
 /* ---------------- Worker Event Loop ---------------- */
@@ -470,6 +697,10 @@ static void *worker_thread_fn(void *arg)
     l3_http_job_t *l3_http_job = NULL;
     strvec_t l3_self_ips;
     sv_init(&l3_self_ips);
+    l3_temp_sockset_t l3_temp_socks;
+    l3_temp_sockset_init(&l3_temp_socks);
+    int l3_bcast_rounds_left = 0;
+    uint64_t l3_bcast_next = 0;
 
     uint64_t next_periodic = ipc_mono_ms();
     uint64_t next_enrich = 0;
@@ -487,10 +718,18 @@ static void *worker_thread_fn(void *arg)
                 scan_next_send = now + (uint64_t)(cfg.retry_interval * 1000.0);
                 continue;
             }
+            if (!cancelled && is_l3_scan && l3_bcast_rounds_left > 0 && now >= l3_bcast_next) {
+                stats.probes_sent += l3_temp_send_bcast_round(&l3_temp_socks, &scan_probes, &cfg, &warnings);
+                l3_bcast_rounds_left--;
+                l3_bcast_next = now + 700;
+                continue;
+            }
             if (!cancelled && is_l3_scan && l3_index < l3_targets.count && now >= l3_next_send) {
                 stats.probes_sent += ipc_send_l3_unicast_batch(
                     &socks, &scan_probes, &l3_targets, l3_index, L3_BATCH_HOSTS,
-                    iface.address, &l3_self_ips, &cfg, &warnings);
+                    iface.address, &l3_self_ips,
+                    l3_temp_socks.fds, &l3_temp_socks.ips, l3_temp_socks.count,
+                    &cfg, &warnings);
                 l3_index += L3_BATCH_HOSTS;
                 if (l3_index > l3_targets.count) l3_index = l3_targets.count;
                 l3_next_send = now + L3_BATCH_INTERVAL_MS;
@@ -526,6 +765,9 @@ static void *worker_thread_fn(void *arg)
                 if (!cancelled) {
                     ipc_enrich_lan_devices(&cache, iface.address, &l3_self_ips);
                 }
+
+                l3_temp_sockset_close(&l3_temp_socks);
+                l3_bcast_rounds_left = 0;
 
                 strvec_t applied_routes;
                 sv_init(&applied_routes);
@@ -592,6 +834,8 @@ static void *worker_thread_fn(void *arg)
         if (scan_active) {
             if (scan_deadline < wake_at) wake_at = scan_deadline;
             if (scan_rounds_left > 0 && scan_next_send < wake_at) wake_at = scan_next_send;
+            if (is_l3_scan && l3_bcast_rounds_left > 0 && l3_bcast_next < wake_at)
+                wake_at = l3_bcast_next;
             if (is_l3_scan && l3_index < l3_targets.count && l3_next_send < wake_at)
                 wake_at = l3_next_send;
         } else {
@@ -599,10 +843,17 @@ static void *worker_thread_fn(void *arg)
             if (next_enrich > 0 && next_enrich < wake_at) wake_at = next_enrich;
         }
 
-        ipc_pollfd_t pfds[MAX_SOCKETS + 1];
+        ipc_pollfd_t pfds[MAX_SOCKETS + MAX_L3_TEMP_SOCKS + 1];
         ipc_nfds_t nfds = 0;
         for (size_t i = 0; i < socks.count; i++) {
             pfds[nfds].fd = (SOCKET_CAST)socks.entries[i].fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        ipc_nfds_t l3_pfd_start = nfds;
+        for (size_t i = 0; i < l3_temp_socks.count; i++) {
+            pfds[nfds].fd = (SOCKET_CAST)l3_temp_socks.fds[i];
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -754,17 +1005,63 @@ static void *worker_thread_fn(void *arg)
                         }
                     }
 
+                    /* Fast raw L2 ARP sweep for same-wire L3 scans: discovers all live hosts
+                     * without flooding the kernel ARP table with hundreds of FAILED entries. */
+                    strvec_t arp_alive;
+                    sv_init(&arp_alive);
+                    bool arp_swept = false;
+                    if (!cmd->gateway[0] && l3_self_ips.count > 0 && iface.mac[0]) {
+                        ipc_device_t **arp_devs = calloc(MAX_L3_TARGET_IPS, sizeof(ipc_device_t *));
+                        if (arp_devs) {
+                            size_t arp_cnt = 0;
+                            arp_swept = ipc_arp_sweep_targets(iface.name, &l3_self_ips, iface.mac,
+                                                              &cmd->http_targets, &eng->scan_cancel,
+                                                              arp_devs, MAX_L3_TARGET_IPS, &arp_cnt);
+                            for (size_t i = 0; i < arp_cnt; i++) {
+                                if (!arp_devs[i]) continue;
+                                if (sv_contains(&l3_self_ips, arp_devs[i]->ip) ||
+                                    (iface.address[0] && !strcmp(arp_devs[i]->ip, iface.address))) {
+                                    ipc_device_free(arp_devs[i]);
+                                } else {
+                                    sv_add_unique(&arp_alive, arp_devs[i]->ip);
+                                    stats.arp_packets++;
+                                    ipc_cache_observe(&cache, arp_devs[i]);
+                                }
+                            }
+                            free(arp_devs);
+                        }
+                    }
+
+                    /* Open temporary same-subnet UDP socket(s) bound to temp IP(s) so multicast,
+                     * broadcast, and unicast L3 probes originate from the target subnet IP. */
+                    l3_temp_sockset_open(&l3_temp_socks, iface.name, &l3_self_ips, cmd->subnet);
+
                     pending_scans[pending_scan_cnt++] = cmd;
                     scan_active = true;
                     is_l3_scan = true;
                     scan_started_mono = ipc_mono_ms();
                     scan_started_wall = ipc_now_ms();
-                    scan_deadline = scan_started_mono + (uint64_t)(cmd->wait_sec * 1000.0);
+                    double eff_wait = cmd->wait_sec;
+                    if (arp_swept && arp_alive.count > 0) {
+                        double fast_wait = (cfg.scan_wait > 2.5) ? cfg.scan_wait : 2.5;
+                        if (eff_wait > fast_wait) eff_wait = fast_wait;
+                    }
+                    scan_deadline = scan_started_mono + (uint64_t)(eff_wait * 1000.0);
                     scan_rounds_left = 0;
+                    l3_bcast_rounds_left = (l3_temp_socks.count > 0) ? 2 : 0;
+                    l3_bcast_next = scan_started_mono;
                     ipc_build_probes(&scan_probes);
                     scan_baseline = stats;
                     sv_free(&l3_targets);
-                    sv_copy(&l3_targets, &cmd->udp_targets);
+                    if (arp_swept && arp_alive.count > 0) {
+                        strvec_t bcasts;
+                        ipc_extract_subnet_broadcasts(cmd->subnet, &bcasts);
+                        for (size_t i = 0; i < bcasts.count; i++) sv_add_unique(&l3_targets, bcasts.items[i]);
+                        for (size_t i = 0; i < arp_alive.count; i++) sv_add_unique(&l3_targets, arp_alive.items[i]);
+                        sv_free(&bcasts);
+                    } else {
+                        sv_copy(&l3_targets, &cmd->udp_targets);
+                    }
                     l3_host_count = (int)cmd->http_targets.count;
                     l3_index = 0;
                     l3_next_send = scan_started_mono;
@@ -772,7 +1069,14 @@ static void *worker_thread_fn(void *arg)
 
                     l3_http_job = calloc(1, sizeof(*l3_http_job));
                     if (l3_http_job) {
-                        sv_copy(&l3_http_job->targets, &cmd->http_targets);
+                        if (arp_swept && arp_alive.count > 0) {
+                            sv_copy(&l3_http_job->targets, &arp_alive);
+                            if (cmd->http_targets.count > arp_alive.count) {
+                                eng->scan_completed = cmd->http_targets.count - arp_alive.count;
+                            }
+                        } else {
+                            sv_copy(&l3_http_job->targets, &cmd->http_targets);
+                        }
                         ipc_strlcpy(l3_http_job->local_ip, iface.address, sizeof(l3_http_job->local_ip));
                         sv_copy(&l3_http_job->skip_ips, &l3_self_ips);
                         if (cmd->n_http_ports > 0) {
@@ -789,6 +1093,7 @@ static void *worker_thread_fn(void *arg)
                             l3_http_job->done = true;
                         }
                     }
+                    sv_free(&arp_alive);
                 }
             }
         }
@@ -799,6 +1104,11 @@ static void *worker_thread_fn(void *arg)
         for (size_t i = 0; i < socks.count; i++) {
             if (pfds[i].revents & POLLIN) {
                 drain_socket(&socks.entries[i], &iface, pkt_buf, &cache, &l3_self_ips, &stats, &warnings);
+            }
+        }
+        for (size_t i = 0; i < l3_temp_socks.count; i++) {
+            if (pfds[l3_pfd_start + i].revents & POLLIN) {
+                drain_socket(&l3_temp_socks.entries[i], &iface, pkt_buf, &cache, &l3_self_ips, &stats, &warnings);
             }
         }
     }
@@ -813,6 +1123,7 @@ static void *worker_thread_fn(void *arg)
         ipc_mutex_destroy(&l3_http_job->lock);
         free(l3_http_job);
     }
+    l3_temp_sockset_close(&l3_temp_socks);
     if (l3_route_mgr) {
         temp_route_free(l3_route_mgr);
         free(l3_route_mgr);
@@ -1428,15 +1739,57 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
 
     uint64_t started_mono = ipc_mono_ms();
     uint64_t started_wall = ipc_now_ms();
-    uint64_t next_send = started_mono;
+    const strvec_t *self_ips = use_mgr ? &mgr.temp_ips : NULL;
+
+    strvec_t cli_arp_alive;
+    sv_init(&cli_arp_alive);
+    bool cli_arp_swept = false;
+    if (use_mgr && (!gateway || !*gateway) && mgr.temp_ips.count > 0 && iface.mac[0] && http_targets.count > 0) {
+        ipc_device_t **arp_devs = calloc(MAX_L3_TARGET_IPS, sizeof(ipc_device_t *));
+        if (arp_devs) {
+            size_t arp_cnt = 0;
+            cli_arp_swept = ipc_arp_sweep_targets(iface.name, &mgr.temp_ips, iface.mac,
+                                                  &http_targets, NULL,
+                                                  arp_devs, MAX_L3_TARGET_IPS, &arp_cnt);
+            for (size_t i = 0; i < arp_cnt; i++) {
+                if (!arp_devs[i]) continue;
+                if (sv_contains(&mgr.temp_ips, arp_devs[i]->ip) ||
+                    (iface.address[0] && !strcmp(arp_devs[i]->ip, iface.address))) {
+                    ipc_device_free(arp_devs[i]);
+                } else {
+                    sv_add_unique(&cli_arp_alive, arp_devs[i]->ip);
+                    stats.arp_packets++;
+                    ipc_cache_observe(&cache, arp_devs[i]);
+                }
+            }
+            free(arp_devs);
+        }
+    }
+    if (cli_arp_swept && cli_arp_alive.count > 0) {
+        strvec_t bcasts;
+        ipc_extract_subnet_broadcasts(subnet, &bcasts);
+        sv_free(&l3_targets);
+        for (size_t i = 0; i < bcasts.count; i++) sv_add_unique(&l3_targets, bcasts.items[i]);
+        for (size_t i = 0; i < cli_arp_alive.count; i++) sv_add_unique(&l3_targets, cli_arp_alive.items[i]);
+        sv_free(&bcasts);
+    }
+
+    l3_temp_sockset_t cli_temp_socks;
+    l3_temp_sockset_init(&cli_temp_socks);
+    if (use_mgr && mgr.temp_ips.count > 0) {
+        l3_temp_sockset_open(&cli_temp_socks, iface.name, &mgr.temp_ips, subnet);
+    }
+
+    uint64_t next_send = ipc_mono_ms();
     int rounds_left = cfg->retries;
+    int cli_bcast_left = (cli_temp_socks.count > 0) ? 2 : 0;
+    uint64_t cli_bcast_next = next_send;
     size_t l3_idx = 0;
-    uint64_t l3_next = started_mono;
+    uint64_t l3_next = next_send;
     double l3_est = (double)((l3_targets.count + L3_BATCH_HOSTS - 1) / L3_BATCH_HOSTS) *
                     ((double)L3_BATCH_INTERVAL_MS / 1000.0);
     double dur = (l3_targets.count > 0 && l3_est + 2.0 > timeout_sec) ? (l3_est + 2.0) : timeout_sec;
-    uint64_t deadline = started_mono + (uint64_t)(dur * 1000.0);
-    const strvec_t *self_ips = use_mgr ? &mgr.temp_ips : NULL;
+    uint64_t deadline = next_send + (uint64_t)(dur * 1000.0);
 
     while (pkt_buf) {
         uint64_t now = ipc_mono_ms();
@@ -1446,10 +1799,18 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
             next_send = now + (uint64_t)(cfg->retry_interval * 1000.0);
             continue;
         }
+        if (cli_bcast_left > 0 && now >= cli_bcast_next) {
+            stats.probes_sent += l3_temp_send_bcast_round(&cli_temp_socks, &probes, cfg, &warnings);
+            cli_bcast_left--;
+            cli_bcast_next = now + 700;
+            continue;
+        }
         if (l3_idx < l3_targets.count && now >= l3_next) {
             stats.probes_sent += ipc_send_l3_unicast_batch(
                 &socks, &probes, &l3_targets, l3_idx, L3_BATCH_HOSTS,
-                iface.address, self_ips, cfg, &warnings);
+                iface.address, self_ips,
+                cli_temp_socks.fds, &cli_temp_socks.ips, cli_temp_socks.count,
+                cfg, &warnings);
             l3_idx += L3_BATCH_HOSTS;
             if (l3_idx > l3_targets.count) l3_idx = l3_targets.count;
             l3_next = now + L3_BATCH_INTERVAL_MS;
@@ -1459,25 +1820,41 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
 
         uint64_t wake = deadline;
         if (rounds_left > 0 && next_send < wake) wake = next_send;
+        if (cli_bcast_left > 0 && cli_bcast_next < wake) wake = cli_bcast_next;
         if (l3_idx < l3_targets.count && l3_next < wake) wake = l3_next;
 
-        ipc_pollfd_t pfds[MAX_SOCKETS];
+        ipc_pollfd_t pfds[MAX_SOCKETS + MAX_L3_TEMP_SOCKS];
+        ipc_nfds_t nfds = 0;
         for (size_t i = 0; i < socks.count; i++) {
-            pfds[i].fd = (SOCKET_CAST)socks.entries[i].fd;
-            pfds[i].events = POLLIN;
-            pfds[i].revents = 0;
+            pfds[nfds].fd = (SOCKET_CAST)socks.entries[i].fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        ipc_nfds_t cli_l3_start = nfds;
+        for (size_t i = 0; i < cli_temp_socks.count; i++) {
+            pfds[nfds].fd = (SOCKET_CAST)cli_temp_socks.fds[i];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
         }
         int rem = (wake > now) ? (int)(wake - now) : 0;
-        if (ipc_poll(pfds, (ipc_nfds_t)socks.count, rem) > 0) {
+        if (ipc_poll(pfds, nfds, rem) > 0) {
             for (size_t i = 0; i < socks.count; i++) {
                 if (pfds[i].revents & POLLIN) {
                     drain_socket(&socks.entries[i], &iface, pkt_buf, &cache, self_ips, &stats, &warnings);
                 }
             }
+            for (size_t i = 0; i < cli_temp_socks.count; i++) {
+                if (pfds[cli_l3_start + i].revents & POLLIN) {
+                    drain_socket(&cli_temp_socks.entries[i], &iface, pkt_buf, &cache, self_ips, &stats, &warnings);
+                }
+            }
         }
     }
 
-    if (http_targets.count > 0) {
+    const strvec_t *eff_http_targets = (cli_arp_swept && cli_arp_alive.count > 0) ? &cli_arp_alive : &http_targets;
+    if (eff_http_targets->count > 0) {
         strvec_t skip;
         sv_init(&skip);
         if (self_ips) sv_merge(&skip, self_ips);
@@ -1491,7 +1868,7 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
         }
         ipc_device_t **hdevs = calloc(MAX_L3_TARGET_IPS, sizeof(ipc_device_t *));
         if (hdevs) {
-            size_t hn = ipc_probe_l3_http_targets(&http_targets, iface.address, &skip,
+            size_t hn = ipc_probe_l3_http_targets(eff_http_targets, iface.address, &skip,
                                                   http_ports, n_http_ports, NULL, NULL,
                                                   hdevs, MAX_L3_TARGET_IPS, 24);
             for (size_t i = 0; i < hn; i++) {
@@ -1505,6 +1882,9 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
 
     absorb_proc_arp(&iface, !IPC_SOCK_VALID(socks.layer2_fd), self_ips, &cache, &stats);
     ipc_enrich_lan_devices(&cache, iface.address, self_ips);
+
+    l3_temp_sockset_close(&cli_temp_socks);
+    sv_free(&cli_arp_alive);
 
     strvec_t applied;
     sv_init(&applied);
