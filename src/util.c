@@ -77,6 +77,30 @@ bool ipc_is_ipv4(const char *s)
     return inet_pton(AF_INET, s, &a) == 1;
 }
 
+bool ipc_parse_ipv4_u32(const char *s, uint32_t *out)
+{
+    if (!ipc_is_ipv4(s)) return false;
+    struct in_addr a;
+    if (inet_pton(AF_INET, s, &a) != 1) return false;
+    *out = ntohl(a.s_addr);
+    return true;
+}
+
+void ipc_u32_to_ipv4(uint32_t ip, char out[46])
+{
+    struct in_addr a = { .s_addr = htonl(ip) };
+    inet_ntop(AF_INET, &a, out, 46);
+}
+
+bool ipc_is_bad_l3_ip(uint32_t ip)
+{
+    uint8_t b0 = (uint8_t)(ip >> 24);
+    if (ip == 0 || ip == 0xFFFFFFFFU) return true;
+    if (b0 == 127) return true;            /* loopback */
+    if (b0 >= 224 && b0 <= 239) return true; /* multicast */
+    return false;
+}
+
 bool ipc_normalize_mac(const char *in, char out[18])
 {
     if (!out) return false;

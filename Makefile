@@ -11,10 +11,10 @@ ifeq ($(STATIC),1)
 endif
 
 TARGET   := ipc-discovery-web
-SRCS     := src/util.c src/netif.c src/protocols.c src/cache.c src/l3scan.c src/engine.c src/http.c src/main.c
+SRCS     := src/util.c src/netif.c src/protocols.c src/cache.c src/route.c src/probe.c src/l3scan.c src/engine.c src/http.c src/main.c
 OBJS     := $(SRCS:.c=.o)
 TEST_BIN := test_suite
-TEST_SRCS:= tests/test_suite.c src/util.c src/protocols.c src/cache.c src/l3scan.c src/netif.c
+TEST_SRCS:= tests/test_suite.c src/util.c src/protocols.c src/cache.c src/route.c src/probe.c src/l3scan.c src/netif.c
 
 .PHONY: all assets test test-asan windows clean strip install uninstall
 

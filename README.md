@@ -104,7 +104,7 @@ flowchart LR
     HTTP -->|唤醒通道 & 命令队列| Engine["单线程 poll() 发现引擎 (engine.c)<br/>实时进度 / 取消控制"]
     Engine --> UDP["UDP 多播/广播 (netif.c)<br/>ONVIF / Uniview / SADP(v4+v6) / DVRIP / DHIP / Xiongmai"]
     Engine --> L2["Linux AF_PACKET / proc arp<br/>Windows GetIpNetTable"]
-    Engine --> L3["L3 跨网段多端口探测与临时路由 (l3scan.c)<br/>ARP检测 + 临时IP/路由 + 多线程HTTP/RTSP"]
+    Engine --> L3["L3 跨网段探测与临时路由 (l3scan.c / route.c / probe.c)<br/>ARP冲突检测 + 临时IP/路由 + 多线程HTTP/RTSP/PTR"]
     UDP --> Parser["安全 XML / JSON / 二进制解析器 (protocols.c)"]
     L2 --> Parser
     L3 --> Parser
@@ -380,7 +380,8 @@ sudo ipc-discovery -i br-lan --subnet 172.18.181.0/24 --gateway 192.168.1.254
 │   └── screenshot-detail.png       # 设备完整元数据弹窗截图
 ├── scripts/
 │   ├── gen_assets.py               # 将 static/* 编译打包为 src/static_assets.h
-│   └── build-ipk.sh                # 零 OpenWrt SDK 打包脚本（生成标准 .ipk）
+│   ├── build-ipk.sh                # 零 OpenWrt SDK 打包脚本（生成标准 .ipk）
+│   └── bump-version.sh             # 一键同步 ipc.h / index.html / README 版本号并重新生成内嵌资源
 ├── tests/
 │   └── test_suite.c                # 全协议解析、802.1Q ARP/DHCP、畸形报文、缓存归并、L3 解析单元测试
 ├── Makefile                        # 本地编译 / 单元测试 / Windows 交叉编译 / 安装规则
@@ -393,7 +394,9 @@ sudo ipc-discovery -i br-lan --subnet 172.18.181.0/24 --gateway 192.168.1.254
 │   ├── netif.c                     # 跨平台网卡枚举、智能选卡、UDP/IPv6 SADP/AF_PACKET、ARP 表、互斥锁
 │   ├── protocols.c                 # 安全非递归 XML 扫描器与六协议 / L2 帧解析器
 │   ├── cache.c                     # 内存设备缓存、身份传递归并、多厂商 RTSP 推导、JSON 序列化
-│   ├── l3scan.c                    # L3 网段/多端口解析、ARP 冲突检测、跨平台临时路由/IP、多线程 HTTP 探测
+│   ├── route.c                     # 跨平台临时路由/辅助 IP 管理与 ARP 冲突检测（Linux / Windows / macOS）
+│   ├── probe.c                     # 主动 HTTP/ONVIF/ISAPI/LAPI/大华/交换机指纹、RTSP/554 与局域网 PTR 反查
+│   ├── l3scan.c                    # L3 网段/多端口解析、单播 UDP 批量发包与多线程扫描/补全调度
 │   ├── engine.c                    # 单线程 poll() 发现引擎、进度与取消控制、CLI 一次性扫描
 │   ├── http.c                      # 多线程 HTTP/1.1 服务、Basic Auth、CSRF 防护、内嵌/外置静态服务
 │   └── main.c                      # 参数与环境变量解析、信号/控制台事件处理与生命周期管理

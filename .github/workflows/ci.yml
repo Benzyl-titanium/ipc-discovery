@@ -31,7 +31,7 @@ jobs:
       - name: Build & run ASan/UBSan live HTTP smoke test
         run: |
           gcc -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 -Isrc \
-            src/util.c src/netif.c src/protocols.c src/cache.c src/l3scan.c src/engine.c src/http.c src/main.c \
+            src/util.c src/netif.c src/protocols.c src/cache.c src/route.c src/probe.c src/l3scan.c src/engine.c src/http.c src/main.c \
             -lpthread -o /tmp/ipc-discovery-web-asan
 
           python3 - <<'PY'

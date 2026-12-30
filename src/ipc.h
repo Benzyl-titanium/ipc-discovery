@@ -284,6 +284,9 @@ uint64_t ipc_mono_ms(void);
 void     ipc_strlcpy(char *dst, const char *src, size_t dst_size);
 void     ipc_trim(char *s);
 bool     ipc_is_ipv4(const char *s);
+bool     ipc_parse_ipv4_u32(const char *s, uint32_t *out);
+void     ipc_u32_to_ipv4(uint32_t ip, char out[46]);
+bool     ipc_is_bad_l3_ip(uint32_t ip);
 bool     ipc_normalize_mac(const char *in, char out[18]);
 bool     ipc_normalize_oui(const char *in, char out[9]);
 void     ipc_format_mac_bytes(const uint8_t mac[6], char out[18]);
@@ -356,15 +359,31 @@ void   ipc_build_result_json(ipc_cache_t *cache, const ipc_iface_t *iface,
                              strbuf_t *sb);
 void   ipc_error_json(const char *msg, const char *service_json, strbuf_t *sb);
 
-/* ---------- l3scan.c ---------- */
-bool   ipc_parse_l3_targets(const char *spec, strvec_t *ips_out, char *err, size_t err_sz);
-void   ipc_extract_subnet_broadcasts(const char *spec, strvec_t *bcasts_out);
+/* ---------- route.c ---------- */
 void   temp_route_init(temp_route_mgr_t *mgr, const ipc_iface_t *iface,
                        const char *subnet_spec, const char *gateway, bool add_temp_ip);
 bool   temp_route_setup(temp_route_mgr_t *mgr, strvec_t *warnings, char *err, size_t err_sz);
 void   temp_route_cleanup(temp_route_mgr_t *mgr);
 void   temp_route_free(temp_route_mgr_t *mgr);
 void   temp_route_cleanup_all_active(void);
+
+/* ---------- probe.c ---------- */
+bool   ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz);
+bool   ipc_hostname_looks_like_model(const char *host);
+bool   ipc_parse_dns_ptr_reply(const uint8_t *pkt, size_t len, uint16_t txid,
+                               char *host_out, size_t host_sz, int *rcode_out);
+bool   ipc_resolve_lan_hostname(const char *ip, const char *mac, char *host_out, size_t host_sz);
+ipc_device_t *ipc_probe_http_endpoint(const char *ip, int port, uint64_t now_ms,
+                                      const oui_db_t *oui_db);
+void   ipc_probe_camera_serial_unauth(const char *ip, int http_port,
+                                      char *serial_out, size_t serial_sz,
+                                      char *fw_out, size_t fw_sz,
+                                      char *model_out, size_t model_sz);
+
+/* ---------- l3scan.c ---------- */
+bool   ipc_parse_l3_targets(const char *spec, strvec_t *ips_out, char *err, size_t err_sz);
+void   ipc_extract_subnet_broadcasts(const char *spec, strvec_t *bcasts_out);
+size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 uint64_t ipc_send_l3_unicast_batch(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                                    const strvec_t *targets, size_t start_idx, size_t batch_len,
                                    const char *local_ip, const strvec_t *skip_ips,
@@ -374,13 +393,7 @@ size_t ipc_probe_l3_http_targets(const strvec_t *target_ips, const char *local_i
                                  volatile int *cancel_flag, volatile size_t *done_counter,
                                  ipc_device_t **out_list, size_t max_out, int max_workers);
 ipc_device_t *ipc_probe_single_ip_ports(const char *ip, const int *ports, size_t nports);
-bool   ipc_probe_rtsp_port(const char *ip, int port, char *banner_out, size_t banner_sz);
-bool   ipc_hostname_looks_like_model(const char *host);
-bool   ipc_parse_dns_ptr_reply(const uint8_t *pkt, size_t len, uint16_t txid,
-                               char *host_out, size_t host_sz, int *rcode_out);
-bool   ipc_resolve_lan_hostname(const char *ip, const char *mac, char *host_out, size_t host_sz);
 void   ipc_enrich_lan_devices(ipc_cache_t *cache, const char *local_ip, const strvec_t *skip_ips);
-size_t ipc_parse_port_list(const char *spec, int *ports_out, size_t max_ports);
 
 /* ---------- engine.c ---------- */
 ipc_engine_t *ipc_engine_create(const ipc_config_t *initial_cfg);
