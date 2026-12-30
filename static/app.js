@@ -34,6 +34,8 @@
     lastResult: null,
     filter: 'all',
     searchQuery: '',
+    selectedKeys: new Set(),
+    lastClickedKey: null,
     autoRefreshMs: 5000,
     refreshTimer: null
   };
@@ -101,6 +103,10 @@
     tabCountOnline: document.getElementById('tab-count-online'),
 
     searchInput: document.getElementById('search-input'),
+    selectionSummary: document.getElementById('selection-summary'),
+    selectionCountText: document.getElementById('selection-count-text'),
+    clearSelectionBtn: document.getElementById('clear-selection-btn'),
+    selectAllChk: document.getElementById('select-all-chk'),
     exportCsvBtn: document.getElementById('export-csv-btn'),
     exportJsonBtn: document.getElementById('export-json-btn'),
     deviceTable: document.getElementById('device-table'),
@@ -499,7 +505,91 @@
     els.lastUpdatedText.textContent = syncMsg;
 
     syncControlsState();
+    pruneSelections();
     renderTable();
+  }
+
+  function deviceKey(device) {
+    if (device && device.mac) return 'mac:' + String(device.mac).toLowerCase();
+    if (device && device.ip) return 'ip:' + String(device.ip);
+    if (device && device.endpoint) return 'ep:' + String(device.endpoint);
+    return 'row:' + [
+      device && device.manufacturer,
+      device && device.model,
+      device && device.serial
+    ].join('|');
+  }
+
+  function pruneSelections() {
+    if (state.selectedKeys.size === 0) return;
+    const activeKeys = new Set(state.devices.map(deviceKey));
+    state.selectedKeys.forEach(function (k) {
+      if (!activeKeys.has(k)) state.selectedKeys.delete(k);
+    });
+    if (state.lastClickedKey && !activeKeys.has(state.lastClickedKey)) {
+      state.lastClickedKey = null;
+    }
+  }
+
+  function getExportDevices() {
+    if (state.selectedKeys.size > 0) {
+      return state.devices.filter(function (d) {
+        return state.selectedKeys.has(deviceKey(d));
+      });
+    }
+    return state.devices.filter(matchesFilterAndSearch);
+  }
+
+  function syncSelectionUI(filtered) {
+    const list = Array.isArray(filtered) ? filtered : state.devices.filter(matchesFilterAndSearch);
+    const totalSelected = state.selectedKeys.size;
+    let selectedInView = 0;
+    list.forEach(function (d) {
+      if (state.selectedKeys.has(deviceKey(d))) selectedInView++;
+    });
+
+    if (els.selectAllChk) {
+      if (list.length === 0) {
+        els.selectAllChk.checked = false;
+        els.selectAllChk.indeterminate = false;
+        els.selectAllChk.disabled = true;
+      } else {
+        els.selectAllChk.disabled = false;
+        els.selectAllChk.checked = selectedInView === list.length;
+        els.selectAllChk.indeterminate = selectedInView > 0 && selectedInView < list.length;
+      }
+    }
+
+    if (els.selectionSummary && els.selectionCountText) {
+      if (totalSelected > 0) {
+        els.selectionSummary.classList.remove('hidden');
+        if (selectedInView !== totalSelected) {
+          els.selectionCountText.textContent = '已选 ' + totalSelected + ' 台（当前页 ' + selectedInView + '）';
+        } else {
+          els.selectionCountText.textContent = '已选 ' + totalSelected + ' 台';
+        }
+      } else {
+        els.selectionSummary.classList.add('hidden');
+      }
+    }
+
+    const canExport = totalSelected > 0 || list.length > 0;
+    if (els.exportCsvBtn) {
+      els.exportCsvBtn.disabled = !canExport;
+      els.exportCsvBtn.textContent = totalSelected > 0 ? ('导出 CSV (' + totalSelected + ')') : '导出 CSV';
+      els.exportCsvBtn.classList.toggle('btn-export-selected', totalSelected > 0);
+      els.exportCsvBtn.title = totalSelected > 0
+        ? ('导出已勾选的 ' + totalSelected + ' 台设备为 CSV')
+        : '导出当前列表全部设备为 CSV';
+    }
+    if (els.exportJsonBtn) {
+      els.exportJsonBtn.disabled = !canExport;
+      els.exportJsonBtn.textContent = totalSelected > 0 ? ('导出 JSON (' + totalSelected + ')') : '导出 JSON';
+      els.exportJsonBtn.classList.toggle('btn-export-selected', totalSelected > 0);
+      els.exportJsonBtn.title = totalSelected > 0
+        ? ('导出已勾选的 ' + totalSelected + ' 台设备为 JSON')
+        : '导出当前列表全部设备为 JSON';
+    }
   }
 
   function matchesFilterAndSearch(device) {
@@ -589,12 +679,57 @@
       } else {
         els.emptyStateTitle.textContent = '当前没有缓存的发现响应或 ARP/DHCP 观察结果';
       }
+      syncSelectionUI(filtered);
       return;
     }
 
     els.emptyState.classList.add('hidden');
 
-    filtered.forEach(function (device) {
+    filtered.forEach(function (device, idx) {
+      const key = deviceKey(device);
+      const isSelected = state.selectedKeys.has(key);
+
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.className = 'row-checkbox';
+      chk.checked = isSelected;
+      chk.setAttribute('aria-label', '选择设备 ' + display(device.ip));
+
+      function applyRowToggle(checked, shiftKey) {
+        if (shiftKey && state.lastClickedKey) {
+          const anchorIdx = filtered.findIndex(function (d) { return deviceKey(d) === state.lastClickedKey; });
+          if (anchorIdx !== -1) {
+            const start = Math.min(anchorIdx, idx);
+            const end = Math.max(anchorIdx, idx);
+            for (let i = start; i <= end; i++) {
+              const k = deviceKey(filtered[i]);
+              if (checked) state.selectedKeys.add(k);
+              else state.selectedKeys.delete(k);
+            }
+            state.lastClickedKey = key;
+            renderTable();
+            return;
+          }
+        }
+        if (checked) state.selectedKeys.add(key);
+        else state.selectedKeys.delete(key);
+        state.lastClickedKey = key;
+        tr.classList.toggle('row-selected', checked);
+        syncSelectionUI(filtered);
+      }
+
+      chk.addEventListener('click', function (e) {
+        e.stopPropagation();
+        applyRowToggle(chk.checked, e.shiftKey);
+      });
+
+      const selectTd = el('td', { className: 'col-select' }, chk);
+      selectTd.addEventListener('click', function (e) {
+        if (e.target === chk) return;
+        chk.checked = !chk.checked;
+        applyRowToggle(chk.checked, e.shiftKey);
+      });
+
       const presenceBadge = device.presence === 'online'
         ? el('span', { className: 'badge badge-online' }, '在线')
         : el('span', { className: 'badge badge-recent' }, '最近出现');
@@ -613,7 +748,8 @@
           }, '查看')
         : el('span', { className: 'muted-dash' }, '-');
 
-      const tr = el('tr', null, [
+      const tr = el('tr', { className: isSelected ? 'row-selected' : '' }, [
+        selectTd,
         el('td', { className: 'mono', style: 'font-weight: 600' }, display(device.ip)),
         el('td', { className: 'mono' }, display(device.mac)),
         el('td', null, presenceBadge),
@@ -628,6 +764,8 @@
       ]);
       els.deviceTbody.appendChild(tr);
     });
+
+    syncSelectionUI(filtered);
   }
 
   function openDeviceModal(device) {
@@ -836,6 +974,8 @@
     syncControlsState();
     try {
       const data = await apiRequest('/api/clear', { method: 'POST', body: {} });
+      state.selectedKeys.clear();
+      state.lastClickedKey = null;
       applyResultPayload(data);
     } catch (err) {
       showError('清除缓存失败：' + err.message);
@@ -970,12 +1110,14 @@
   }
 
   function exportJson() {
-    const filtered = state.devices.filter(matchesFilterAndSearch);
+    const devices = getExportDevices();
+    if (devices.length === 0) return;
     const payload = {
       exported_at: new Date().toISOString(),
       interface: state.lastResult && state.lastResult.interface,
-      count: filtered.length,
-      devices: filtered
+      selection_mode: state.selectedKeys.size > 0 ? 'selected' : 'filtered',
+      count: devices.length,
+      devices: devices
     };
     downloadBlob('ipc-discovery-' + Date.now() + '.json', JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
   }
@@ -989,10 +1131,11 @@
   }
 
   function exportCsv() {
-    const filtered = state.devices.filter(matchesFilterAndSearch);
+    const devices = getExportDevices();
+    if (devices.length === 0) return;
     const headers = ['IP', 'MAC', 'Presence', 'Classification', 'Protocols', 'Manufacturer', 'OUI_Vendor', 'Model', 'Name', 'Serial', 'Firmware', 'Web_URL', 'RTSP_Port', 'RTSP_URLs', 'Command_Port'];
     const lines = [headers.join(',')];
-    filtered.forEach(function (d) {
+    devices.forEach(function (d) {
       const rtspList = (d.rtsp_urls && d.rtsp_urls.length) ? d.rtsp_urls : (d.rtsp_url_hints || []);
       lines.push([
         d.ip,
@@ -1084,6 +1227,36 @@
 
     els.exportCsvBtn.addEventListener('click', exportCsv);
     els.exportJsonBtn.addEventListener('click', exportJson);
+
+    if (els.selectAllChk) {
+      els.selectAllChk.addEventListener('change', function () {
+        const filtered = state.devices.filter(matchesFilterAndSearch);
+        const checkAll = els.selectAllChk.checked;
+        filtered.forEach(function (d) {
+          const k = deviceKey(d);
+          if (checkAll) state.selectedKeys.add(k);
+          else state.selectedKeys.delete(k);
+        });
+        state.lastClickedKey = null;
+        renderTable();
+      });
+      const selectAllTh = els.selectAllChk.parentElement;
+      if (selectAllTh) {
+        selectAllTh.addEventListener('click', function (e) {
+          if (e.target === els.selectAllChk || els.selectAllChk.disabled) return;
+          els.selectAllChk.checked = !els.selectAllChk.checked;
+          els.selectAllChk.dispatchEvent(new Event('change'));
+        });
+      }
+    }
+
+    if (els.clearSelectionBtn) {
+      els.clearSelectionBtn.addEventListener('click', function () {
+        state.selectedKeys.clear();
+        state.lastClickedKey = null;
+        renderTable();
+      });
+    }
 
     els.modalCloseBtn.addEventListener('click', closeModal);
     if (els.modalDeepProbeBtn) {

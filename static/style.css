@@ -725,6 +725,63 @@ body {
   color: var(--text-muted);
 }
 
+.selection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 5px 0 11px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  border: 1px solid #bfdbfe;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+#selection-count-text {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.selection-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.selection-clear-btn:hover {
+  background: rgba(37, 99, 235, 0.18);
+  color: var(--primary-hover);
+}
+
+.btn-export-selected {
+  border-color: #93c5fd;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.btn-export-selected:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+
 .protocol-legend {
   padding: 8px 16px;
   background: var(--surface-subtle);
@@ -782,9 +839,36 @@ body {
 
 .device-table td:nth-child(1),
 .device-table td:nth-child(2),
-.device-table td:nth-child(5),
+.device-table td:nth-child(3),
+.device-table td:nth-child(6),
 .device-table td:last-child {
   white-space: nowrap;
+}
+
+.device-table th.col-select,
+.device-table td.col-select {
+  width: 38px;
+  padding-left: 12px;
+  padding-right: 6px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.row-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.device-table tbody tr.row-selected {
+  background: #eff6ff;
+}
+
+.device-table tbody tr.row-selected:hover {
+  background: #dbeafe;
 }
 
 .device-table tbody tr:hover {

@@ -179,6 +179,10 @@
 
         <div class="toolbar-right">
           <input type="search" id="search-input" class="form-input search-input" placeholder="搜索 IP / MAC / 厂商 / 型号 / 序列号...">
+          <span id="selection-summary" class="selection-pill hidden">
+            <span id="selection-count-text">已选 0 项</span>
+            <button id="clear-selection-btn" class="selection-clear-btn" type="button" title="清空所有勾选">清空</button>
+          </span>
           <button id="export-csv-btn" class="btn btn-outline btn-sm" type="button">导出 CSV</button>
           <button id="export-json-btn" class="btn btn-outline btn-sm" type="button">导出 JSON</button>
         </div>
@@ -200,6 +204,9 @@
         <table class="device-table" id="device-table">
           <thead>
             <tr>
+              <th class="col-select">
+                <input type="checkbox" id="select-all-chk" class="row-checkbox" aria-label="全选当前列表设备" title="全选 / 取消全选当前页设备">
+              </th>
               <th>IP 地址</th>
               <th>MAC 地址</th>
               <th>状态</th>
