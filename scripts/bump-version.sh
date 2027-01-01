@@ -55,9 +55,9 @@ sub_file("static/index.html", [
 ])
 
 sub_file("README.md", [
-    (r'(ipc-discovery-web_)[0-9]+(?:\.[0-9]+)+(_linux-[a-z0-9_]+\.ipk)', rf'\g<1>{ver}\g<2>'),
+    (r'(ipc-discovery-web_)[0-9]+(?:\.[0-9]+)+(_linux-[a-z0-9_]+\.(?:ipk|apk))', rf'\g<1>{ver}\g<2>'),
     (r'(ipc-discovery-web-v)[0-9]+(?:\.[0-9]+)+(-(windows|macos|linux)-[a-z0-9_]+)', rf'\g<1>{ver}\g<2>'),
-    (r'(build-ipk\.sh\s+\./ipc-discovery-web\s+)[0-9]+(?:\.[0-9]+)+(\s+)', rf'\g<1>{ver}\g<2>'),
+    (r'(build-(?:ipk|apk)\.sh\s+\./ipc-discovery-web\s+)[0-9]+(?:\.[0-9]+)+(\s+)', rf'\g<1>{ver}\g<2>'),
 ])
 PY
 

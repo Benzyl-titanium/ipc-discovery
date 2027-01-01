@@ -41,6 +41,9 @@ if [ -f /etc/openwrt_release ] || [ -x /sbin/procd ]; then
     /etc/init.d/ipc-discovery-web restart
     echo "已安装并启动 OpenWrt 服务: /etc/init.d/ipc-discovery-web"
     echo "Web 控制台默认地址: http://<路由器IP>:8080"
+    if command -v apk >/dev/null 2>&1; then
+        echo "注意：手工安装的文件不会登记到 apk 数据库（不会出现在 apk info 中）；OpenWrt 25.12+ 建议改用 .apk 包安装。"
+    fi
 else
     echo "==> 检测到标准 Linux 环境..."
     mkdir -p /usr/local/bin /usr/local/share/ipc-discovery/static /etc/default

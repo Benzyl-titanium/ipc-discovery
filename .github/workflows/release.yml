@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-linux:
-    name: Build Linux + OpenWrt IPK (${{ matrix.arch }})
+    name: Build Linux + OpenWrt IPK/APK (${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -48,7 +48,7 @@ jobs:
           file ./ipc-discovery-web
           ls -lh ./ipc-discovery-web
 
-      - name: Package .tar.gz and OpenWrt .ipk
+      - name: Package .tar.gz, OpenWrt .ipk and .apk
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -71,15 +71,18 @@ jobs:
 
           sh ./scripts/build-ipk.sh ./ipc-discovery-web "${VER}" "${ARCH}" \
             "release_out/ipc-discovery-web_${VER}_linux-${ARCH}.ipk"
+          sh ./scripts/build-apk.sh ./ipc-discovery-web "${VER}" "${ARCH}" \
+            "release_out/ipc-discovery-web_${VER}_linux-${ARCH}.apk"
           ls -lh release_out/
 
-      - name: Upload Linux & IPK artifacts
+      - name: Upload Linux, IPK & APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pkg-linux-${{ matrix.arch }}
           path: |
             release_out/*.tar.gz
             release_out/*.ipk
+            release_out/*.apk
 
   build-windows:
     name: Build Windows x86_64 Single Binary (.exe)
@@ -183,16 +186,31 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.ipk *.exe *.zip | tee SHA256SUMS.txt
+          sha256sum *.tar.gz *.ipk *.apk *.exe *.zip | tee SHA256SUMS.txt
+
+      - name: Resolve release notes
+        id: notes
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          NOTES="docs/release-notes/${TAG_NAME}.md"
+          if [ -f "$NOTES" ]; then
+            echo "body_path=$NOTES" >> "$GITHUB_OUTPUT"
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}
           files: |
             artifacts/*.tar.gz
             artifacts/*.ipk
+            artifacts/*.apk
             artifacts/*.exe
             artifacts/*.zip
             artifacts/SHA256SUMS.txt

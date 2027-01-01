@@ -42,11 +42,13 @@
 
 与依赖 Python、Node.js 或 `libexpat` / `libjson-c` / `libubus` 的传统方案不同，本项目完全采用 **纯 C11** 编写，将 Web 前端资源直接内嵌至二进制中，内置多线程 HTTP/1.1 服务、非递归安全 XML 扫描器、深度受限 JSON 编解码器与多协议发现引擎。无论是在路由器还是 Windows / macOS 上，**只需单个可执行文件即可独立运行**，无需安装任何运行库或拷贝静态目录。
 
+安装包同时提供 **OpenWrt 25.12+ `.apk`**（apk-tools v3）与 **OpenWrt ≤24.10 / Kwrt `.ipk`**（opkg），按设备实际包管理器（`command -v apk` / `command -v opkg`）选择即可。
+
 ### 性能与资源占用
 
 | 平台与形态 | 体积 | 外部依赖 | 说明 |
 |---|---:|---:|---|
-| **OpenWrt `.ipk` 安装包**（`aarch64` 等） | **~128 KB** | **0** | 含单文件静态二进制 + `procd` 脚本 + UCI 配置，`opkg install` 一键部署 |
+| **OpenWrt `.apk` / `.ipk` 安装包**（`aarch64` 等） | **~128 KB** | **0** | 含单文件静态二进制 + `procd` 脚本 + UCI 配置，OpenWrt 25.12+ 用 `apk add`，≤24.10 / Kwrt 用 `opkg install` 一键部署 |
 | **Linux 静态单文件**（`musl` + 内嵌 Web UI） | **~270 KB** | **0** | 无需 Python / `libexpat` / `libjson-c` / 外部 `static/` 目录，路由器常驻 `VmRSS` 约 400 KB |
 | **Windows x64 原生单文件**（`.exe` + 内嵌 Web UI） | **~288 KB** | **0** | 仅调用系统自带 `WS2_32` / `IPHLPAPI` / `KERNEL32`，零第三方 DLL，双击或命令行即用 |
 | **磁盘持久化写入** | **0** | — | 所有设备缓存仅驻留内存，服务停止即清空 |
@@ -71,7 +73,7 @@
 ### 2. 被动二层观察、交换机 / 网络设备识别与 RTSP 端口自动校验
 
 - **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）与 **LLDP (`0x88cc`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
-- **无特权与 Windows 自动回退**：Linux 普通用户自动读取 `/proc/net/arp`，Windows 原生调用 `GetIpNetTable()` 读取系统内核 ARP 表。
+- **无特权与 Windows 自动回退**：Linux root/`CAP_NET_RAW` 用 `AF_PACKET` 实时嗅探，普通用户通过 Netlink `RTM_GETNEIGH` 读取内核邻居表（区分 `REACHABLE` / `STALE`，不会复活离线设备），Windows 原生调用 `GetIpNetTable()`。
 - **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
 - **自动 RTSP `554` 校验、交换机 HTTP 指纹与局域网型号反查**：
   - 对未在 UDP 报文中显式上报 `RtspPort` 的已确认摄像机，自动发起极速 TCP `554` `RTSP OPTIONS` 探测并在详情页准确展示 RTSP 端口；
@@ -121,32 +123,68 @@ flowchart LR
 
 [GitHub Releases](https://github.com/Benzyl-titanium/ipc-discovery/releases) 自动构建并发布全平台产物与 `SHA256SUMS.txt`：
 
-#### OpenWrt / Kwrt 路由器（`.ipk` 一键安装）
+#### OpenWrt 25.12+（`apk`）与 OpenWrt ≤24.10 / Kwrt（`opkg`）
+
+OpenWrt 25.12 起包管理器由 `opkg` 换成 `apk`，包格式也从 `.ipk` 变为 apk-tools v3 的 `.apk`；**旧 `.ipk` 不能 `apk add`**。Kwrt 等定制版即使版本号是 25.12 也可能仍保留 `opkg`，请以设备上的 `command -v apk` / `command -v opkg` 为准。
 
 ```sh
-# 根据路由器架构选择对应 .ipk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
-opkg install ./ipc-discovery-web_1.4.2_linux-aarch64.ipk
+# OpenWrt 25.12+（apk）：按 /etc/apk/arch 选择同 ISA 的 .apk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
+apk add --allow-untrusted ./ipc-discovery-web_1.4.3_linux-aarch64.apk
+
+# 路由器离线或软件源不可达时，跳过 feed 访问（本包零依赖）
+apk add --allow-untrusted --no-network --repositories-file /dev/null \
+  ./ipc-discovery-web_1.4.3_linux-aarch64.apk
+
+# OpenWrt ≤24.10，或仍使用 opkg 的 Kwrt：
+opkg install ./ipc-discovery-web_1.4.3_linux-aarch64.ipk
+
+# 验证安装、服务状态与版本
+apk info -e ipc-discovery-web || opkg list-installed ipc-discovery-web
+/etc/init.d/ipc-discovery-web status
+ipc-discovery --version
+
+# 升级：指向新版本包重新执行同一条 apk add / opkg install 即可（保留 /etc/config/ipc-discovery-web）
+apk add --allow-untrusted ./ipc-discovery-web_1.4.3_linux-aarch64.apk
+opkg install ./ipc-discovery-web_1.4.3_linux-aarch64.ipk
+```
+
+发布包未签名，本地安装需要 `--allow-untrusted`。`.apk` 元数据标记为 `noarch`，可跨同一 ISA 的 OpenWrt 子架构（如 `aarch64_cortex-a53` / `aarch64_generic`）安装；静态二进制本身仍须与路由器 ISA 匹配，按 `cat /etc/apk/arch` 的 ISA 前缀选包即可。
+
+#### 无包管理器 / 手工安装（手头只有旧 `.ipk` 且固件已切 apk 时）
+
+可直接部署文件；这种方式不会出现在 `apk info` 或 `opkg list-installed` 中：
+
+```sh
+cp ./ipc-discovery-web /usr/sbin/ipc-discovery-web
+chmod 0755 /usr/sbin/ipc-discovery-web
+ln -sf ../sbin/ipc-discovery-web /usr/bin/ipc-discovery
+cp ./openwrt/ipc-discovery-web.init /etc/init.d/ipc-discovery-web
+chmod 0755 /etc/init.d/ipc-discovery-web
+cp ./openwrt/ipc-discovery-web.config /etc/config/ipc-discovery-web
+chmod 0644 /etc/config/ipc-discovery-web
+/etc/init.d/ipc-discovery-web enable
+/etc/init.d/ipc-discovery-web restart
 ```
 
 #### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.4.2-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.4.3-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.4.2-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.4.3-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.4.2-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.4.3-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
 #### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-按芯片下载 `ipc-discovery-web-v1.4.2-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.2-macos-x86_64.zip`（Intel）解压后：
+按芯片下载 `ipc-discovery-web-v1.4.3-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.3-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.2-macos-arm64
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.3-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
@@ -173,8 +211,8 @@ ipc-discovery-web --open-browser
 #### 服务器 Linux（常驻 `systemd` 服务安装）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.4.2-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.4.2-linux-x86_64
+tar -xzf ipc-discovery-web-v1.4.3-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.4.3-linux-x86_64
 sudo sh ./install.sh
 ```
 
@@ -199,7 +237,7 @@ make test-asan
 # root 权限运行（完整启用 AF_PACKET 实时二层嗅探、SO_BINDTODEVICE 与跨网段临时路由）
 sudo ./ipc-discovery-web
 
-# 或普通用户运行（全部六种主动发现协议可用，二层自动读取 /proc/net/arp）
+# 或普通用户运行（全部六种主动发现协议可用，二层自动读取 Netlink 邻居表）
 ./ipc-discovery-web --port 8080
 ```
 
@@ -211,7 +249,7 @@ sudo ./ipc-discovery-web
 
 ## 交叉编译支持
 
-使用 `zig cc` 即可在单台 Linux 机器上一键编译全平台（5 种 Linux 静态架构 + Windows x64 原生 `.exe` + OpenWrt `.ipk`）：
+使用 `zig cc` 即可在单台 Linux 机器上一键编译全平台（5 种 Linux 静态架构 + Windows x64 原生 `.exe` + OpenWrt `.ipk` / `.apk`）：
 
 | 目标平台 / 架构 | 常见设备 | 编译命令示例 |
 |---|---|---|
@@ -222,10 +260,14 @@ sudo ./ipc-discovery-web
 | **RISC-V 64 (`riscv64-linux-musl`)** | RISC-V 开发板 / 网关 | `make clean && make CC="zig cc -target riscv64-linux-musl" STATIC=1 CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -s"` |
 | **Windows x64 (`x86_64-windows-gnu`)** | Windows 10 / 11 / Server x64（零第三方 DLL） | `make clean && make windows` |
 
-从任意 Linux 静态二进制打包 OpenWrt `.ipk`（无需 OpenWrt SDK）：
+从任意 Linux 静态二进制打包 OpenWrt `.ipk` 与 `.apk`（无需 OpenWrt SDK）：
 
 ```bash
-sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.2 aarch64 dist/ipc-discovery-web_1.4.2_linux-aarch64.ipk
+# .ipk：OpenWrt ≤24.10 / 保留 opkg 的 Kwrt（零外部工具）
+sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.3 aarch64 dist/ipc-discovery-web_1.4.3_linux-aarch64.ipk
+
+# .apk：OpenWrt 25.12+（需要 apk-tools v3 的 `apk mkpkg`，或 Docker 自动使用 alpine:3.23）
+sh ./scripts/build-apk.sh ./ipc-discovery-web 1.4.3 aarch64 dist/ipc-discovery-web_1.4.3_linux-aarch64.apk
 ```
 
 ---
@@ -234,7 +276,7 @@ sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.2 aarch64 dist/ipc-discovery-w
 
 ### OpenWrt / Kwrt 路由器
 
-推荐使用 `.ipk` 安装（`opkg install ...ipk`），或解压 `.tar.gz` 后执行 `sh ./install.sh`。
+OpenWrt 25.12+ 用 `.apk`（`apk add --allow-untrusted ...apk`），OpenWrt ≤24.10 及保留 `opkg` 的 Kwrt 用 `.ipk`（`opkg install ...ipk`）；也可解压 `.tar.gz` 后执行 `sh ./install.sh` 手工部署（不注册到包管理器）。
 
 常用 UCI 管理命令：
 
@@ -250,8 +292,10 @@ uci set ipc-discovery-web.main.auth='admin:your-strong-password'
 uci commit ipc-discovery-web
 /etc/init.d/ipc-discovery-web restart
 
-# 卸载（ipk 安装方式）
-opkg remove ipc-discovery-web
+# 卸载
+apk del ipc-discovery-web      # OpenWrt 25.12+（.apk 安装）
+opkg remove ipc-discovery-web  # OpenWrt ≤24.10 / Kwrt（.ipk 安装）
+sh ./uninstall.sh              # 手工安装（保留 /etc/config/ipc-discovery-web）
 ```
 
 ### 标准 Linux（`systemd`）
@@ -376,13 +420,14 @@ sudo ipc-discovery -i br-lan --subnet 172.18.181.0/24 --gateway 192.168.1.254
 .
 ├── .github/workflows/
 │   ├── ci.yml                      # CI（-Werror 编译、C 单元测试 ASan/UBSan、HTTP 安全冒烟测试、6 平台交叉编译）
-│   └── release.yml                 # Tag 自动构建 5 架构 Linux .tar.gz + OpenWrt .ipk + Windows .exe + SHA256SUMS
+│   └── release.yml                 # Tag 自动构建 5 架构 Linux .tar.gz + OpenWrt .ipk/.apk + Windows .exe + SHA256SUMS
 ├── docs/
 │   ├── screenshot-dashboard.png    # Web 控制台主界面截图
 │   └── screenshot-detail.png       # 设备完整元数据弹窗截图
 ├── scripts/
 │   ├── gen_assets.py               # 将 static/* 编译打包为 src/static_assets.h
-│   ├── build-ipk.sh                # 零 OpenWrt SDK 打包脚本（生成标准 .ipk）
+│   ├── build-ipk.sh                # 零 OpenWrt SDK 打包脚本（生成 OpenWrt ≤24.10 / opkg 用 .ipk）
+│   ├── build-apk.sh                # 零 OpenWrt SDK 打包脚本（生成 OpenWrt 25.12+ / apk v3 用 .apk）
 │   └── bump-version.sh             # 一键同步 ipc.h / index.html / README 版本号并重新生成内嵌资源
 ├── tests/
 │   └── test_suite.c                # 全协议解析、802.1Q ARP/DHCP、畸形报文、缓存归并、L3 解析单元测试
@@ -403,7 +448,7 @@ sudo ipc-discovery -i br-lan --subnet 172.18.181.0/24 --gateway 192.168.1.254
 │   ├── http.c                      # 多线程 HTTP/1.1 服务、Basic Auth、CSRF 防护、内嵌/外置静态服务
 │   └── main.c                      # 参数与环境变量解析、信号/控制台事件处理与生命周期管理
 ├── static/                         # Web 控制台前端源码（HTML / JS / CSS）
-├── openwrt/                        # OpenWrt procd 启动脚本与 UCI 配置
+├── openwrt/                        # OpenWrt procd 启动脚本与 UCI 配置（.ipk 与 .apk 共用）
 └── systemd/                        # 最小权限沙箱加固 systemd 单元文件
 ```
 
