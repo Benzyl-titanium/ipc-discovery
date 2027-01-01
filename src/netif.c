@@ -916,7 +916,7 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
 #else
         if (l2_err == EPERM || l2_err == EACCES) {
             ipc_warning_once(warnings,
-                "AF_PACKET 未授权（非 root 模式）：无法实时嗅探 ARP/DHCP 帧，已自动切换为读取内核 /proc/net/arp 邻居表");
+                "AF_PACKET 未授权（非 root 模式）：无法实时嗅探 ARP/DHCP/CSADP 帧或发送海康 CSADP 二层发现，已自动切换为读取内核邻居表 (Netlink)");
         } else {
             char msg[220];
             snprintf(msg, sizeof(msg), "ARP/DHCP listener could not be opened: %s", strerror(l2_err));
@@ -1137,6 +1137,21 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                                 (struct sockaddr *)&dst6, sizeof(dst6)) >= 0) {
                 sent++;
             }
+        }
+    }
+    /* Hikvision CSADP: L2 SADP Inquiry (EtherType 0x8033), works without IP/ONVIF/SADP UDP */
+    if (!cfg->no_sadp && IPC_SOCK_VALID(socks->layer2_fd)) {
+        struct in_addr a4;
+        uint8_t ip4[4] = {0}, ip6[16] = {0}, frame[80];
+        if (iface->address[0] && inet_pton(AF_INET, iface->address, &a4) == 1) {
+            memcpy(ip4, &a4, 4);
+        }
+        static uint32_t csadp_seq;
+        if (csadp_seq == 0) csadp_seq = (uint32_t)ipc_now_ms();
+        csadp_seq++;
+        size_t flen = ipc_build_hik_csadp_probe(frame, iface->mac, ip4, ip6, csadp_seq);
+        if (flen > 0 && ipc_send_nosig(socks->layer2_fd, frame, flen) == (ptrdiff_t)flen) {
+            sent++;
         }
     }
     if (IPC_SOCK_VALID(socks->xiongmai_fd)) {

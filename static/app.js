@@ -7,6 +7,7 @@
     'uniview-wsdiscovery': { label: 'UNV', cls: 'proto-unv' },
     'uniview-lapi': { label: 'UNV-LAPI', cls: 'proto-unv' },
     'hikvision-sadp': { label: 'SADP', cls: 'proto-sadp' },
+    'hikvision-csadp': { label: 'SADP-L2', cls: 'proto-sadp' },
     'hikvision-isapi': { label: 'HIK-ISAPI', cls: 'proto-sadp' },
     'dahua-dvrip': { label: 'DVRIP', cls: 'proto-dahua' },
     'dahua-dhip': { label: 'DHIP', cls: 'proto-dahua' },
@@ -341,7 +342,7 @@
         els.rootHint.textContent = '';
         els.rootHint.appendChild(el('strong', null, 'Windows 普通用户模式运行中：'));
         els.rootHint.appendChild(document.createTextNode(
-          '五种主动发现协议（ONVIF / 宇视 / 海康 SADP / 大华 DVRIP & DHIP）与系统 ARP 邻居表均可正常工作；如需使用跨网段自动临时路由与辅助 IP，请使用「管理员模式」启动。'
+          '主动发现协议（ONVIF / 宇视 / 海康 SADP(UDP) / 大华 DVRIP & DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）与系统 ARP 邻居表均可正常工作；海康 CSADP 二层发现仅支持 Linux root/CAP_NET_RAW；如需使用跨网段自动临时路由与辅助 IP，请使用「管理员模式」启动。'
         ));
         els.rootHint.classList.remove('hidden');
       }

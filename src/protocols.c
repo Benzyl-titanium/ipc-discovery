@@ -12,6 +12,7 @@
 #define ETH_P_8021Q_VAL  0x8100
 #define ETH_P_8021AD_VAL 0x88A8
 #define ETH_P_LLDP_VAL   0x88CC
+#define ETH_P_HIK_CSADP  0x8033
 
 static uint16_t rd_be16(const uint8_t *p)
 {
@@ -27,6 +28,12 @@ static uint32_t rd_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t rd_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
 static void packed_ipv4(const uint8_t p[4], char out[46])
@@ -1188,6 +1195,124 @@ size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *sou
     return parse_onvif_xml(xml, xlen, source_ip, now_ms, out_list, max_out);
 }
 
+/* ---------------- Hikvision CSADP (Native SADP over Ethernet 0x8033) ---------------- */
+
+static uint16_t csadp_checksum(const uint8_t *frame, size_t len)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        if (i == 12) continue; /* checksum field is zeroed while summing */
+        sum += ((uint32_t)frame[i] << 8) | frame[i + 1];
+    }
+    if (len & 1) sum += (uint32_t)frame[len - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+size_t ipc_build_hik_csadp_probe(uint8_t out[80], const char *src_mac,
+                                 const uint8_t src_ipv4[4], const uint8_t src_ipv6[16],
+                                 uint32_t counter)
+{
+    if (!out || !src_mac || !src_ipv4) return 0;
+    unsigned m0, m1, m2, m3, m4, m5;
+    if (sscanf(src_mac, "%x:%x:%x:%x:%x:%x", &m0, &m1, &m2, &m3, &m4, &m5) != 6) return 0;
+    if (m0 > 0xFF || m1 > 0xFF || m2 > 0xFF || m3 > 0xFF || m4 > 0xFF || m5 > 0xFF) return 0;
+    if ((m0 | m1 | m2 | m3 | m4 | m5) == 0 || (m0 & m1 & m2 & m3 & m4 & m5) == 0xFF) return 0;
+    uint8_t mac[6] = { (uint8_t)m0, (uint8_t)m1, (uint8_t)m2,
+                       (uint8_t)m3, (uint8_t)m4, (uint8_t)m5 };
+
+    memset(out, 0, 80);
+    memset(out, 0xFF, 6);
+    memcpy(out + 6, mac, 6);
+    out[12] = 0x80; out[13] = 0x33;
+    uint8_t *f = out + 14;
+    f[0] = 0x21; f[1] = 0x02; f[2] = 0x01; f[3] = 0x42;
+    f[4] = (uint8_t)(counter >> 24); f[5] = (uint8_t)(counter >> 16);
+    f[6] = (uint8_t)(counter >> 8);  f[7] = (uint8_t)counter;
+    f[8] = 0x06; f[9] = 0x04;
+    f[10] = 0x03; f[11] = 0x00; /* Inquiry */
+    memcpy(f + 14, mac, 6);
+    memcpy(f + 20, src_ipv4, 4);
+    memset(f + 24, 0xFF, 6);
+    if (src_ipv6) memcpy(f + 38, src_ipv6, 16);
+    uint16_t csum = csadp_checksum(f, 80 - 14);
+    f[12] = (uint8_t)(csum & 0xFF);
+    f[13] = (uint8_t)(csum >> 8);
+    return 80;
+}
+
+static void csadp_copy_str(const uint8_t *p, size_t max_len, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!p) return;
+    size_t w = 0;
+    while (w < max_len && w + 1 < out_sz) {
+        unsigned char c = p[w];
+        if (c == 0) break;
+        if (c < 0x20 || c > 0x7E) break;
+        out[w++] = (char)c;
+    }
+    out[w] = '\0';
+    ipc_trim(out);
+}
+
+static ipc_device_t *parse_hik_csadp_frame(const uint8_t *cs, size_t clen, uint64_t now_ms)
+{
+    if (clen < 38 + 48) return NULL;
+    if (cs[0] != 0x21 || (cs[1] != 0x01 && cs[1] != 0x02) ||
+        cs[8] != 0x06 || cs[9] != 0x04 || cs[10] != 0x04) return NULL; /* InquiryResponse */
+    char mac[18], ip[46], mask[46], gw[46];
+    ipc_format_mac_bytes(cs + 14, mac);
+    if (!strcmp(mac, "00:00:00:00:00:00") || !strcmp(mac, "ff:ff:ff:ff:ff:ff")) return NULL;
+    packed_ipv4(cs + 20, ip);
+    if (ip[0] && (!strncmp(ip, "224.", 4) || !strncmp(ip, "239.", 4) || !strcmp(ip, "255.255.255.255"))) {
+        ip[0] = '\0';
+    }
+    packed_ipv4(cs + 34, mask);
+
+    const uint8_t *pl = cs + 38;
+    size_t plen = clen - 38;
+    char sn[129] = "", model[129] = "", fw[193] = "";
+    csadp_copy_str(pl, plen < 48 ? plen : 48, sn, sizeof(sn));
+    if (!sn[0]) return NULL;
+    if (plen > 64) csadp_copy_str(pl + 64, plen - 64 > 48 ? 48 : plen - 64, fw, sizeof(fw));
+    if (plen > 316) csadp_copy_str(pl + 316, plen - 316 > 48 ? 48 : plen - 316, model, sizeof(model));
+    if (!model[0] && plen > 292) csadp_copy_str(pl + 292, plen - 292 > 24 ? 24 : plen - 292, model, sizeof(model));
+
+    ipc_device_t *dev = ipc_device_new("hikvision-csadp", ip, now_ms);
+    if (!dev) return NULL;
+    ipc_strlcpy(dev->mac, mac, sizeof(dev->mac));
+    if (ip[0]) ipc_strlcpy(dev->ip, ip, sizeof(dev->ip));
+    ipc_strlcpy(dev->serial, sn, sizeof(dev->serial));
+    if (model[0]) ipc_strlcpy(dev->model, model, sizeof(dev->model));
+    if (fw[0]) ipc_strlcpy(dev->firmware, fw, sizeof(dev->firmware));
+    if (mask[0]) ipc_strlcpy(dev->subnet_mask, mask, sizeof(dev->subnet_mask));
+    if (plen >= 216) {
+        packed_ipv4(pl + 212, gw);
+        if (gw[0]) ipc_strlcpy(dev->gateway, gw, sizeof(dev->gateway));
+    }
+    if (plen >= 56) {
+        uint32_t cp = rd_be32(pl + 52);
+        if (cp > 0 && cp <= 65535) dev->command_port = (int)cp;
+    }
+    if (plen >= 282) {
+        uint16_t hp = rd_be16(pl + 280);
+        if (hp > 0) dev->http_port = (int)hp;
+    }
+    if (ipc_strcasestr(model, "ezviz") || !strncasecmp(model, "CS-", 3) ||
+        ipc_strcasestr(sn, "ezviz") || !strncasecmp(sn, "CS-", 3)) {
+        ipc_strlcpy(dev->manufacturer, "EZVIZ", sizeof(dev->manufacturer));
+    } else if (ipc_strcasestr(model, "hilook") || ipc_strcasestr(sn, "hilook")) {
+        ipc_strlcpy(dev->manufacturer, "HiLook", sizeof(dev->manufacturer));
+    } else {
+        ipc_strlcpy(dev->manufacturer, "Hikvision", sizeof(dev->manufacturer));
+    }
+    ipc_strlcpy(dev->manufacturer_source, "protocol", sizeof(dev->manufacturer_source));
+    if (dev->ip[0]) ipc_build_web_url(dev->ip, dev->http_port, "http", dev->web_url, sizeof(dev->web_url));
+    return dev;
+}
+
 /* ---------------- Layer-2 Raw Ethernet Frame Parser (ARP & DHCP Discover) ---------------- */
 
 ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t now_ms,
@@ -1203,6 +1328,12 @@ ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t 
         ethertype = rd_be16(frame + off + 2);
         off += 4;
         vlan_tags++;
+    }
+
+    if (ethertype == ETH_P_HIK_CSADP) {
+        ipc_device_t *dev = parse_hik_csadp_frame(frame + off, len - off, now_ms);
+        if (dev && proto_out) *proto_out = "hikvision-csadp";
+        return dev;
     }
 
     if (ethertype == ETH_P_ARP_VAL) {

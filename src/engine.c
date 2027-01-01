@@ -340,6 +340,7 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
                 continue;
             }
             if (l2p && !strcmp(l2p, "dhcp")) stats->dhcp_packets++;
+            else if (l2p && !strcmp(l2p, "hikvision-csadp")) stats->datagrams_received++;
             else stats->arp_packets++;
             ipc_cache_observe(cache, dev);
             continue;

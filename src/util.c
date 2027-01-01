@@ -316,6 +316,7 @@ bool ipc_is_active_camera_protocol(const char *proto)
         "onvif-wsdiscovery",
         "uniview-wsdiscovery",
         "hikvision-sadp",
+        "hikvision-csadp",
         "dahua-dvrip",
         "dahua-dhip",
         "xiongmai-dvrip",

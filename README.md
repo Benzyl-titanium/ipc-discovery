@@ -57,13 +57,14 @@
 
 ## 核心特性
 
-### 1. 七大主流安防与网络设备主动发现协议（含 IPv6 SADP）
+### 1. 主流安防与网络设备主动发现协议（含 IPv6 SADP 与二层 CSADP）
 
 | 协议 | 本地源端口 | 目的地址 | 目的端口 | 探测报文 |
 |---|---:|---|---:|---|
 | **ONVIF WS-Discovery** | `3705` | `239.255.255.250` | `3702` | `<tns:Probe>` |
 | **宇视 Uniview 扩展** | `3705` | `255.255.255.255` + 子网定向广播 | `3702` | `<tns:UniviewProbe>` |
 | **海康威视 SADP (IPv4 + IPv6)** | `37020` | `239.255.255.250` + `ff02::c` | `37020` | `<Probe><Types>inquiry</Types>...` |
+| **海康威视 CSADP（原生二层 SADP / SADP-L2）** | 原始以太网帧 | 广播 `ff:ff:ff:ff:ff:ff` | EtherType `0x8033` | `21 02 01 42` Inquiry（16-bit 校验和）；响应返回型号/序列号/固件/HTTP 与命令端口，适用于未开启 SADP UDP / ONVIF 或未配置 IP 的海康设备（需 Linux root / `CAP_NET_RAW`） |
 | **大华 DVRIP** | `5051`（冲突自动退回临时端口） | `255.255.255.255` | `5050` | 32 字节 `A3` 查询 / `B3` 二进制与文本响应 |
 | **大华 DHIP** | `37809 / 37810 / 37811` | `239.255.255.251` + `255.255.255.255` | `37810 / 37820 / 8087` | 32 字节 `DHIP` 头 + `DHDiscover.search` JSON（`uni=1 / uni=0` 双模式，兼容跨网段大华摄像机与 `DH-IS/CS/PFS/SG` 交换机） |
 | **雄迈 / 巨峰 UDP** | `34569` | `255.255.255.255` + 子网定向广播 | `34569` | 20 字节 `IPSEARCH_REQ` + JSON 响应（支持小端十六进制 IP 解码） |
@@ -72,7 +73,7 @@
 
 ### 2. 被动二层观察、交换机 / 网络设备识别与 RTSP 端口自动校验
 
-- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）与 **LLDP (`0x88cc`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离。
+- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）、**LLDP (`0x88cc`)** 与 **海康 CSADP (`0x8033`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离；同时主动发送海康 CSADP 二层 Inquiry 帧，用于发现 SADP UDP / ONVIF 关闭或未配置 IP 的海康设备。
 - **无特权与 Windows 自动回退**：Linux root/`CAP_NET_RAW` 用 `AF_PACKET` 实时嗅探，普通用户通过 Netlink `RTM_GETNEIGH` 读取内核邻居表（区分 `REACHABLE` / `STALE`，不会复活离线设备），Windows 原生调用 `GetIpNetTable()`。
 - **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
 - **自动 RTSP `554` 校验、交换机 HTTP 指纹与局域网型号反查**：
@@ -107,7 +108,7 @@ flowchart LR
     Browser["Web 浏览器 / 外部脚本"] -->|HTTP/1.1 & JSON API| HTTP["内置多线程 HTTP 服务器 (http.c)<br/>Basic Auth / CSRF / 内嵌单文件 UI"]
     HTTP -->|唤醒通道 & 命令队列| Engine["单线程 poll() 发现引擎 (engine.c)<br/>实时进度 / 取消控制"]
     Engine --> UDP["UDP 多播/广播 (netif.c)<br/>ONVIF / Uniview / SADP(v4+v6) / DVRIP / DHIP / Xiongmai"]
-    Engine --> L2["Linux AF_PACKET / proc arp<br/>Windows GetIpNetTable"]
+    Engine --> L2["Linux AF_PACKET / Netlink 邻居表<br/>海康 CSADP (0x8033) / Windows GetIpNetTable"]
     Engine --> L3["L3 跨网段探测与临时路由 (l3scan.c / route.c / probe.c)<br/>ARP冲突检测 + 临时IP/路由 + 多线程HTTP/RTSP/PTR"]
     UDP --> Parser["安全 XML / JSON / 二进制解析器 (protocols.c)"]
     L2 --> Parser
@@ -129,14 +130,14 @@ OpenWrt 25.12 起包管理器由 `opkg` 换成 `apk`，包格式也从 `.ipk` �
 
 ```sh
 # OpenWrt 25.12+（apk）：按 /etc/apk/arch 选择同 ISA 的 .apk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
-apk add --allow-untrusted ./ipc-discovery-web_1.4.3_linux-aarch64.apk
+apk add --allow-untrusted ./ipc-discovery-web_1.4.4_linux-aarch64.apk
 
 # 路由器离线或软件源不可达时，跳过 feed 访问（本包零依赖）
 apk add --allow-untrusted --no-network --repositories-file /dev/null \
-  ./ipc-discovery-web_1.4.3_linux-aarch64.apk
+  ./ipc-discovery-web_1.4.4_linux-aarch64.apk
 
 # OpenWrt ≤24.10，或仍使用 opkg 的 Kwrt：
-opkg install ./ipc-discovery-web_1.4.3_linux-aarch64.ipk
+opkg install ./ipc-discovery-web_1.4.4_linux-aarch64.ipk
 
 # 验证安装、服务状态与版本
 apk info -e ipc-discovery-web || opkg list-installed ipc-discovery-web
@@ -144,8 +145,8 @@ apk info -e ipc-discovery-web || opkg list-installed ipc-discovery-web
 ipc-discovery --version
 
 # 升级：指向新版本包重新执行同一条 apk add / opkg install 即可（保留 /etc/config/ipc-discovery-web）
-apk add --allow-untrusted ./ipc-discovery-web_1.4.3_linux-aarch64.apk
-opkg install ./ipc-discovery-web_1.4.3_linux-aarch64.ipk
+apk add --allow-untrusted ./ipc-discovery-web_1.4.4_linux-aarch64.apk
+opkg install ./ipc-discovery-web_1.4.4_linux-aarch64.ipk
 ```
 
 发布包未签名，本地安装需要 `--allow-untrusted`。`.apk` 元数据标记为 `noarch`，可跨同一 ISA 的 OpenWrt 子架构（如 `aarch64_cortex-a53` / `aarch64_generic`）安装；静态二进制本身仍须与路由器 ISA 匹配，按 `cat /etc/apk/arch` 的 ISA 前缀选包即可。
@@ -168,23 +169,23 @@ chmod 0644 /etc/config/ipc-discovery-web
 
 #### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.4.3-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.4.4-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.4.3-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.4.4-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.4.3-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.4.4-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
 
 #### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-按芯片下载 `ipc-discovery-web-v1.4.3-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.3-macos-x86_64.zip`（Intel）解压后：
+按芯片下载 `ipc-discovery-web-v1.4.4-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.4-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.3-macos-arm64
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.4-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
@@ -211,8 +212,8 @@ ipc-discovery-web --open-browser
 #### 服务器 Linux（常驻 `systemd` 服务安装）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.4.3-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.4.3-linux-x86_64
+tar -xzf ipc-discovery-web-v1.4.4-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.4.4-linux-x86_64
 sudo sh ./install.sh
 ```
 
@@ -237,7 +238,7 @@ make test-asan
 # root 权限运行（完整启用 AF_PACKET 实时二层嗅探、SO_BINDTODEVICE 与跨网段临时路由）
 sudo ./ipc-discovery-web
 
-# 或普通用户运行（全部六种主动发现协议可用，二层自动读取 Netlink 邻居表）
+# 或以普通用户运行（UDP 主动发现协议可用，二层自动读取 Netlink 邻居表；海康 CSADP 二层发现需 root/CAP_NET_RAW）
 ./ipc-discovery-web --port 8080
 ```
 
@@ -264,10 +265,10 @@ sudo ./ipc-discovery-web
 
 ```bash
 # .ipk：OpenWrt ≤24.10 / 保留 opkg 的 Kwrt（零外部工具）
-sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.3 aarch64 dist/ipc-discovery-web_1.4.3_linux-aarch64.ipk
+sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.4 aarch64 dist/ipc-discovery-web_1.4.4_linux-aarch64.ipk
 
 # .apk：OpenWrt 25.12+（需要 apk-tools v3 的 `apk mkpkg`，或 Docker 自动使用 alpine:3.23）
-sh ./scripts/build-apk.sh ./ipc-discovery-web 1.4.3 aarch64 dist/ipc-discovery-web_1.4.3_linux-aarch64.apk
+sh ./scripts/build-apk.sh ./ipc-discovery-web 1.4.4 aarch64 dist/ipc-discovery-web_1.4.4_linux-aarch64.apk
 ```
 
 ---
@@ -438,8 +439,8 @@ sudo ipc-discovery -i br-lan --subnet 172.18.181.0/24 --gateway 192.168.1.254
 │   ├── ipc.h                       # 核心数据结构与跨模块声明
 │   ├── static_assets.h             # 编译期内嵌 Web UI 静态资源字节数组
 │   ├── util.c                      # 安全字符串、JSON 编解码、扩展 OUI 离线库、无 Shell 子进程执行
-│   ├── netif.c                     # 跨平台网卡枚举、智能选卡、UDP/IPv6 SADP/AF_PACKET、ARP 表、互斥锁
-│   ├── protocols.c                 # 安全非递归 XML 扫描器与六协议 / L2 帧解析器
+│   ├── netif.c                     # 跨平台网卡枚举、智能选卡、UDP/IPv6 SADP/CSADP 发包、AF_PACKET、ARP 表、互斥锁
+│   ├── protocols.c                 # 安全非递归 XML 扫描器与多协议 / L2（ARP/DHCP/LLDP/CSADP）帧解析器
 │   ├── cache.c                     # 内存设备缓存、身份传递归并、多厂商 RTSP 推导、JSON 序列化
 │   ├── route.c                     # 跨平台临时路由/辅助 IP 管理与 ARP 冲突检测（Linux / Windows / macOS）
 │   ├── probe.c                     # 主动 HTTP/ONVIF/ISAPI/LAPI/大华/交换机指纹、RTSP/554 与局域网 PTR 反查

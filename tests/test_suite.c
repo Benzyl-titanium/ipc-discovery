@@ -296,6 +296,101 @@ static void test_sadp_dvrip_dhip_xiongmai(void)
     }
 }
 
+static void test_hikvision_csadp_layer2(void)
+{
+    /* Probe builder must reproduce the capture's Hikvision CSADP checksum. */
+    uint8_t src_ip[4] = { 192, 168, 124, 78 };
+    uint8_t src_ip6[16] = {
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+        0xed, 0x85, 0xf8, 0xfe, 0x00, 0x2c, 0x5b, 0x4d
+    };
+    uint8_t req[80];
+    size_t rl = ipc_build_hik_csadp_probe(req, "f4:7b:09:47:1d:e6", src_ip, src_ip6, 0x59);
+    EXPECT(rl == 80, "build CSADP inquiry length");
+    EXPECT(req[12] == 0x80 && req[13] == 0x33, "CSADP EtherType 0x8033");
+    EXPECT(req[14] == 0x21 && req[15] == 0x02 && req[24] == 0x03, "CSADP inquiry header");
+    EXPECT(req[14 + 12] == 0x3f && req[14 + 13] == 0x3b,
+           "CSADP inquiry checksum matches captured frame");
+
+    /* Captured DS-IPC-B12H-I CSADP InquiryResponse (EtherType 0x8033, 416 bytes). */
+    static const char hex_resp[] =
+        "f47b09471de6849a409c490a8033210101f60000005e060404008581849a409c"
+        "490ac0a87c7dffffffffffff00000000ffffff0044532d4950432d423132482d"
+        "4932303139313030384141434844363935393333383700000000000000000000"
+        "000000000002342100001f40000000000000000056352e352e3830336275696c"
+        "6420323130383137000000000000000000000000000000000000000000000000"
+        "0000000056372e31206275696c64203231303332360000000000000000000000"
+        "0000000000000000000000000000000000000000313937302d30312d30312030"
+        "303a30303a313600000000000000000000000000000000000000000000000000"
+        "00000000029cb52ec0a87c01fd9fac5c33960000869a40fffe9c490a00000000"
+        "000000000000000000000000404f000b00000000000000000000000000000000"
+        "00000000000000000000000000500000000000000000000044532d3243445654"
+        "2d434d502d530000000000000000000044532d4950432d423132482d49000000"
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    uint8_t resp[416];
+    for (size_t i = 0; i < sizeof(resp); i++) {
+        unsigned v = 0;
+        sscanf(hex_resp + i * 2, "%2x", &v);
+        resp[i] = (uint8_t)v;
+    }
+
+    EXPECT(ipc_build_hik_csadp_probe(req, "00:00:00:00:00:00", src_ip, NULL, 1) == 0,
+           "reject zero MAC in CSADP probe");
+    EXPECT(ipc_build_hik_csadp_probe(req, "ff:ff:ff:ff:ff:ff", src_ip, NULL, 1) == 0,
+           "reject broadcast MAC in CSADP probe");
+
+    const char *proto = NULL;
+    ipc_device_t *dev = ipc_parse_layer2_frame(resp, sizeof(resp), 5000, &proto);
+    EXPECT(dev != NULL, "parse Hikvision CSADP InquiryResponse");
+    if (dev) {
+        EXPECT(proto && !strcmp(proto, "hikvision-csadp"), "CSADP proto_out");
+        EXPECT(sv_contains(&dev->protocols, "hikvision-csadp"), "CSADP protocol tag");
+        EXPECT_STREQ(dev->ip, "192.168.124.125", "CSADP IP");
+        EXPECT_STREQ(dev->mac, "84:9a:40:9c:49:0a", "CSADP MAC");
+        EXPECT_STREQ(dev->model, "DS-IPC-B12H-I", "CSADP model");
+        EXPECT_STREQ(dev->serial, "DS-IPC-B12H-I20191008AACHD69593387", "CSADP serial");
+        EXPECT_STREQ(dev->firmware, "V5.5.803build 210817", "CSADP firmware");
+        EXPECT_STREQ(dev->subnet_mask, "255.255.255.0", "CSADP subnet mask");
+        EXPECT_STREQ(dev->gateway, "192.168.124.1", "CSADP gateway");
+        EXPECT(dev->http_port == 80 && dev->command_port == 8000, "CSADP ports");
+        EXPECT_STREQ(dev->manufacturer, "Hikvision", "CSADP manufacturer");
+        EXPECT(ipc_is_active_camera_protocol("hikvision-csadp"), "CSADP classified as active camera");
+        strvec_t hints;
+        ipc_build_rtsp_hints(dev, &hints);
+        EXPECT(hints.count == 2 && strstr(hints.items[0], "/Streaming/Channels/101") != NULL,
+               "CSADP generates Hikvision RTSP hints");
+        sv_free(&hints);
+        ipc_device_free(dev);
+    }
+
+    /* 802.1Q VLAN-tagged CSADP response with unconfigured IP (0.0.0.0) */
+    uint8_t vlan_resp[420];
+    memcpy(vlan_resp, resp, 12);
+    wr_be16(vlan_resp + 12, 0x8100);
+    wr_be16(vlan_resp + 14, 10);
+    memcpy(vlan_resp + 16, resp + 12, sizeof(resp) - 12);
+    memset(vlan_resp + 18 + 20, 0, 4); /* zero IPv4 */
+    ipc_device_t *vdev = ipc_parse_layer2_frame(vlan_resp, sizeof(vlan_resp), 5003, &proto);
+    EXPECT(vdev != NULL, "parse VLAN-tagged unconfigured-IP CSADP response");
+    if (vdev) {
+        EXPECT_STREQ(vdev->ip, "", "CSADP 0.0.0.0 yields empty IP");
+        EXPECT_STREQ(vdev->web_url, "", "CSADP empty IP skips web_url");
+        EXPECT_STREQ(vdev->mac, "84:9a:40:9c:49:0a", "VLAN CSADP MAC");
+        EXPECT_STREQ(vdev->model, "DS-IPC-B12H-I", "VLAN CSADP model");
+        ipc_device_free(vdev);
+    }
+
+    /* Invalid MAC/IP length fields in CSADP header must be rejected */
+    uint8_t bad_hdr[416];
+    memcpy(bad_hdr, resp, sizeof(resp));
+    bad_hdr[14 + 8] = 4; /* invalid hlen */
+    EXPECT(ipc_parse_layer2_frame(bad_hdr, sizeof(bad_hdr), 5004, NULL) == NULL,
+           "reject CSADP response with invalid hlen");
+
+    EXPECT(ipc_parse_layer2_frame(req, sizeof(req), 5001, NULL) == NULL, "ignore CSADP request frame");
+    EXPECT(ipc_parse_layer2_frame(resp, 14 + 40, 5002, NULL) == NULL, "reject truncated CSADP response");
+}
+
 static void test_layer2_vlan_arp_and_dhcp(void)
 {
     /* 802.1Q VLAN-tagged ARP reply frame */
@@ -918,6 +1013,7 @@ int main(void)
     test_util_and_json();
     test_onvif_and_uniview();
     test_sadp_dvrip_dhip_xiongmai();
+    test_hikvision_csadp_layer2();
     test_layer2_vlan_arp_and_dhcp();
     test_malformed_and_fuzz_inputs();
     test_cache_merge_and_l3_parsers();

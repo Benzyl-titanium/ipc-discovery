@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.4.3-c"
+#define IPC_VERSION              "1.4.4-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -354,6 +354,9 @@ size_t ipc_parse_udp_payload(const uint8_t *payload, size_t len, const char *sou
                              uint64_t now_ms, ipc_device_t **out_list, size_t max_out);
 ipc_device_t *ipc_parse_layer2_frame(const uint8_t *frame, size_t len, uint64_t now_ms,
                                      const char **proto_out);
+size_t ipc_build_hik_csadp_probe(uint8_t out[80], const char *src_mac,
+                                 const uint8_t src_ipv4[4], const uint8_t src_ipv6[16],
+                                 uint32_t counter);
 bool   ipc_xml_find_first(const char *xml, size_t xml_len, const char *local_tag,
                           char *out, size_t out_sz);
 void   ipc_xml_find_all(const char *xml, size_t xml_len, const char *local_tag, strvec_t *out);

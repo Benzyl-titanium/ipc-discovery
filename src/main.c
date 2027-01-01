@@ -93,7 +93,7 @@ static void print_usage(const char *prog)
         "  --oui-file PATH           自定义 OUI 映射文件路径 (默认: %s)\n"
         "  --no-onvif                禁用 ONVIF 与 Uniview WS-Discovery\n"
         "  --no-uniview              仅禁用 Uniview 广播扩展\n"
-        "  --no-sadp                 禁用海康 SADP 发现\n"
+        "  --no-sadp                 禁用海康 SADP（含二层 CSADP）发现\n"
         "  --no-dahua                禁用大华 DVRIP 与 DHIP 发现\n"
         "  --no-xiongmai             禁用雄迈 UDP/34569 发现\n"
         "  --no-tiandy               禁用天地伟业 NVSS 发现\n"
@@ -351,16 +351,16 @@ int main(int argc, char **argv)
     if (!ipc_is_root()) {
 #ifdef _WIN32
         fprintf(stderr,
-                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈 / TP-Link）全部可用；"
-                "如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
+                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP UDP / 大华 / 雄迈 / TP-Link）全部可用；"
+                "海康 CSADP 二层发现需 Linux root/CAP_NET_RAW；如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
 #elif defined(__APPLE__)
         fprintf(stderr,
                 "提示: 当前以普通用户运行。主动发现协议全部可用，二层邻居自动读取系统 ARP 表；"
                 "如需三层自动临时路由/辅助 IP，请使用 sudo 运行。\n");
 #else
         fprintf(stderr,
-                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP / 大华 / 雄迈 / TP-Link）全部可用，"
-                "二层邻居已自动切换为读取 /proc/net/arp。\n");
+                "提示: 当前以非 root 普通用户运行。主动发现协议（ONVIF / Uniview / SADP UDP / 大华 / 雄迈 / TP-Link）全部可用，"
+                "二层邻居已自动切换为读取内核邻居表 (Netlink)；海康 CSADP 二层发现需 root/CAP_NET_RAW。\n");
 #endif
     }
 

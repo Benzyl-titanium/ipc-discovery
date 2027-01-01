@@ -252,7 +252,8 @@ void ipc_build_rtsp_hints(const ipc_device_t *dev, strvec_t *hints)
 
     const char *mfg = dev->manufacturer[0] ? dev->manufacturer : dev->oui_vendor;
     char url[256];
-    if (str_contains_ci(mfg, "hikvision") || sv_contains(&dev->protocols, "hikvision-sadp")) {
+    if (str_contains_ci(mfg, "hikvision") || sv_contains(&dev->protocols, "hikvision-sadp") ||
+        sv_contains(&dev->protocols, "hikvision-csadp")) {
         snprintf(url, sizeof(url), "%s/Streaming/Channels/101", base); sv_add_unique(hints, url);
         snprintf(url, sizeof(url), "%s/Streaming/Channels/102", base); sv_add_unique(hints, url);
     } else if (str_contains_ci(mfg, "dahua") ||

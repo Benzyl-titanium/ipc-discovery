@@ -18,8 +18,8 @@
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">IPC 摄像机发现 <span id="version-badge" class="version-badge">v1.4.3-c</span></h1>
-          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP &amp; LLDP / 二层 ARP &amp; DHCP 资产探测</p>
+          <h1 class="brand-title">IPC 摄像机发现 <span id="version-badge" class="version-badge">v1.4.4-c</span></h1>
+          <p class="brand-subtitle">ONVIF / Uniview / 海康 SADP &amp; CSADP / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP &amp; LLDP / 二层 ARP &amp; DHCP 资产探测</p>
         </div>
       </div>
 
@@ -31,7 +31,7 @@
 
     <!-- 权限与告警提示区 -->
     <div id="root-hint" class="alert alert-info hidden">
-      <strong>非 root 模式运行中：</strong>主动发现协议（ONVIF / 宇视 / 海康 SADP / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）均可正常工作，二层设备已自动切换为读取内核 <code>/proc/net/arp</code> 邻居表（仅实时原始以太网帧嗅探与 <code>SO_BINDTODEVICE</code> 已跳过）。
+      <strong>非 root 模式运行中：</strong>主动发现协议（ONVIF / 宇视 / 海康 SADP(UDP) / 大华 DVRIP &amp; DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）均可正常工作，二层设备已自动切换为读取内核邻居表（Netlink）；实时原始以太网帧嗅探与海康 CSADP 二层发现需 root / CAP_NET_RAW。
     </div>
     <div id="error-banner" class="alert alert-error hidden"></div>
     <div id="warnings-banner" class="alert alert-warning hidden"></div>
@@ -100,7 +100,7 @@
           <span class="protocol-label">启用主动协议：</span>
           <label class="checkbox-label"><input type="checkbox" id="cfg-onvif" checked> ONVIF WS-Discovery</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-uniview" checked> 宇视 Uniview 扩展</label>
-          <label class="checkbox-label"><input type="checkbox" id="cfg-sadp" checked> 海康 SADP</label>
+          <label class="checkbox-label"><input type="checkbox" id="cfg-sadp" checked> 海康 SADP / CSADP</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-dahua" checked> 大华 DVRIP &amp; DHIP</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-xiongmai" checked> 雄迈 UDP/34569</label>
           <label class="checkbox-label"><input type="checkbox" id="cfg-tiandy" checked> 天地伟业 NVSS</label>
@@ -192,7 +192,7 @@
         <span class="legend-title"><strong>来源简写：</strong></span>
         <span class="legend-item"><span class="proto-tag proto-onvif">ONVIF</span>标准 WS-Discovery</span>
         <span class="legend-item"><span class="proto-tag proto-unv">UNV</span>宇视扩展</span>
-        <span class="legend-item"><span class="proto-tag proto-sadp">SADP</span>海康威视</span>
+        <span class="legend-item"><span class="proto-tag proto-sadp">SADP / SADP-L2</span>海康威视（UDP / 二层 CSADP）</span>
         <span class="legend-item"><span class="proto-tag proto-dahua">DVRIP/DHIP</span>大华股份</span>
         <span class="legend-item"><span class="proto-tag proto-xm">XM</span>雄迈</span>
         <span class="legend-item"><span class="proto-tag proto-tiandy">NVSS</span>天地伟业</span>
