@@ -350,9 +350,11 @@ int main(int argc, char **argv)
 
     if (!ipc_is_root()) {
 #ifdef _WIN32
-        fprintf(stderr,
-                "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP UDP / 大华 / 雄迈 / TP-Link）全部可用；"
-                "海康 CSADP 二层发现需 Linux root/CAP_NET_RAW；如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
+        fprintf(stderr, "%s",
+                ipc_npcap_available()
+                    ? "提示: 当前以非管理员身份运行（已检测到 Npcap，支持海康 CSADP 二层发现与实时二层嗅探；若 Npcap 启用了仅管理员模式或需三层自动临时路由/辅助 IP，请右键以管理员身份运行）。\n"
+                    : "提示: 当前以非管理员身份运行。主动发现协议（ONVIF / Uniview / SADP UDP / 大华 / 雄迈 / 天地伟业 / TP-Link）全部可用；"
+                      "如需海康 CSADP 二层发现与实时二层嗅探请安装 Npcap（Wireshark/海康 SADP 工具自带）；如需三层自动临时路由/辅助 IP，请右键以管理员身份运行。\n");
 #elif defined(__APPLE__)
         fprintf(stderr,
                 "提示: 当前以普通用户运行。主动发现协议全部可用，二层邻居自动读取系统 ARP 表；"

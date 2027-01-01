@@ -140,8 +140,9 @@ static void service_json_unlocked(const ipc_engine_t *e, strbuf_t *sb)
     else sb_append(sb, "null");
     sb_append(sb, ",\"last_error\":");
     sb_json_str(sb, e->last_error);
-    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":false,\"scan_progress\":{\"active\":%s,\"mode\":",
+    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":%s,\"scan_progress\":{\"active\":%s,\"mode\":",
                ipc_is_root() ? "true" : "false",
+               ipc_npcap_available() ? "true" : "false",
                e->scanning ? "true" : "false");
     sb_json_str(sb, e->scan_mode);
     sb_append(sb, ",\"subnet\":");
@@ -373,6 +374,38 @@ static void drain_socket(const ipc_sock_entry_t *entry, const ipc_iface_t *iface
                 ipc_cache_observe(cache, parsed[i]);
             }
         }
+    }
+}
+
+static void drain_pcap_l2(void *pcap_handle, const ipc_iface_t *iface, uint8_t *pkt_buf,
+                          ipc_cache_t *cache, const strvec_t *self_ips, ipc_stats_t *stats)
+{
+    if (!pcap_handle) return;
+    for (int pkt = 0; pkt < MAX_SOCKET_DRAIN; pkt++) {
+        int n = ipc_pcap_recv_frame(pcap_handle, pkt_buf, 65535);
+        if (n <= 0) break;
+        if (n < 14) continue;
+        if (iface->mac[0]) {
+            char smac[18];
+            ipc_format_mac_bytes(pkt_buf + 6, smac);
+            if (!strcmp(smac, iface->mac)) continue;
+        }
+        uint64_t now_ms = ipc_now_ms();
+        const char *l2p = NULL;
+        ipc_device_t *dev = ipc_parse_layer2_frame(pkt_buf, (size_t)n, now_ms, &l2p);
+        if (!dev) continue;
+        if (iface->mac[0] && !strcmp(dev->mac, iface->mac)) {
+            ipc_device_free(dev);
+            continue;
+        }
+        if (self_ips && dev->ip[0] && sv_contains(self_ips, dev->ip)) {
+            ipc_device_free(dev);
+            continue;
+        }
+        if (l2p && !strcmp(l2p, "dhcp")) stats->dhcp_packets++;
+        else if (l2p && !strcmp(l2p, "hikvision-csadp")) stats->datagrams_received++;
+        else stats->arp_packets++;
+        ipc_cache_observe(cache, dev);
     }
 }
 
@@ -885,10 +918,17 @@ static void *worker_thread_fn(void *arg)
 
         uint64_t cur = ipc_mono_ms();
         int timeout_ms = (wake_at > cur) ? (int)(wake_at - cur) : 0;
+        if (socks.pcap_handle) {
+            int cap = scan_active ? 20 : 250;
+            if (timeout_ms > cap) timeout_ms = cap;
+        }
         int rc = ipc_poll(pfds, nfds, timeout_ms);
         if (rc < 0) {
             if (ipc_sock_is_eintr(ipc_sock_errno())) continue;
             break;
+        }
+        if (socks.pcap_handle) {
+            drain_pcap_l2(socks.pcap_handle, &iface, pkt_buf, &cache, &l3_self_ips, &stats);
         }
         if (rc == 0) continue;
 
@@ -1411,8 +1451,9 @@ void ipc_engine_list_interfaces_json(ipc_engine_t *eng, strbuf_t *sb)
     sb_json_str(sb, has_def ? def.name : (n > 0 ? list[0].name : ""));
     sb_append(sb, ",\"configured_interface\":");
     sb_json_str(sb, cfg_if);
-    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":false}",
-               ipc_is_root() ? "true" : "false");
+    sb_appendf(sb, ",\"is_root\":%s,\"platform\":\"" IPC_PLATFORM_NAME "\",\"npcap_available\":%s}",
+               ipc_is_root() ? "true" : "false",
+               ipc_npcap_available() ? "true" : "false");
 }
 
 void ipc_engine_get_config_json(ipc_engine_t *eng, strbuf_t *sb)
@@ -1861,7 +1902,12 @@ int ipc_run_oneshot_cli(const ipc_config_t *cfg, const char *subnet,
             nfds++;
         }
         int rem = (wake > now) ? (int)(wake - now) : 0;
-        if (ipc_poll(pfds, nfds, rem) > 0) {
+        if (socks.pcap_handle && rem > 20) rem = 20;
+        int rc = ipc_poll(pfds, nfds, rem);
+        if (socks.pcap_handle) {
+            drain_pcap_l2(socks.pcap_handle, &iface, pkt_buf, &cache, self_ips, &stats);
+        }
+        if (rc > 0) {
             for (size_t i = 0; i < socks.count; i++) {
                 if (pfds[i].revents & POLLIN) {
                     drain_socket(&socks.entries[i], &iface, pkt_buf, &cache, self_ips, &stats, &warnings);

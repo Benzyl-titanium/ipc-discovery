@@ -64,7 +64,7 @@
 | **ONVIF WS-Discovery** | `3705` | `239.255.255.250` | `3702` | `<tns:Probe>` |
 | **宇视 Uniview 扩展** | `3705` | `255.255.255.255` + 子网定向广播 | `3702` | `<tns:UniviewProbe>` |
 | **海康威视 SADP (IPv4 + IPv6)** | `37020` | `239.255.255.250` + `ff02::c` | `37020` | `<Probe><Types>inquiry</Types>...` |
-| **海康威视 CSADP（原生二层 SADP / SADP-L2）** | 原始以太网帧 | 广播 `ff:ff:ff:ff:ff:ff` | EtherType `0x8033` | `21 02 01 42` Inquiry（16-bit 校验和）；响应返回型号/序列号/固件/HTTP 与命令端口，适用于未开启 SADP UDP / ONVIF 或未配置 IP 的海康设备（需 Linux root / `CAP_NET_RAW`） |
+| **海康威视 CSADP（原生二层 SADP / SADP-L2）** | 原始以太网帧 | 广播 `ff:ff:ff:ff:ff:ff` | EtherType `0x8033` | `21 02 01 42` Inquiry（16-bit 校验和）；响应返回型号/序列号/固件/HTTP 与命令端口，适用于未开启 SADP UDP / ONVIF 或未配置 IP 的海康设备（Linux 需 `root`/`CAP_NET_RAW`，Windows 需安装 Npcap/WinPcap 动态加载） |
 | **大华 DVRIP** | `5051`（冲突自动退回临时端口） | `255.255.255.255` | `5050` | 32 字节 `A3` 查询 / `B3` 二进制与文本响应 |
 | **大华 DHIP** | `37809 / 37810 / 37811` | `239.255.255.251` + `255.255.255.255` | `37810 / 37820 / 8087` | 32 字节 `DHIP` 头 + `DHDiscover.search` JSON（`uni=1 / uni=0` 双模式，兼容跨网段大华摄像机与 `DH-IS/CS/PFS/SG` 交换机） |
 | **雄迈 / 巨峰 UDP** | `34569` | `255.255.255.255` + 子网定向广播 | `34569` | 20 字节 `IPSEARCH_REQ` + JSON 响应（支持小端十六进制 IP 解码） |
@@ -73,8 +73,8 @@
 
 ### 2. 被动二层观察、交换机 / 网络设备识别与 RTSP 端口自动校验
 
-- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`）**：通过 `AF_PACKET` 监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）、**LLDP (`0x88cc`)** 与 **海康 CSADP (`0x8033`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并启用 `SO_BINDTODEVICE` 严格多网卡隔离；同时主动发送海康 CSADP 二层 Inquiry 帧，用于发现 SADP UDP / ONVIF 关闭或未配置 IP 的海康设备。
-- **无特权与 Windows 自动回退**：Linux root/`CAP_NET_RAW` 用 `AF_PACKET` 实时嗅探，普通用户通过 Netlink `RTM_GETNEIGH` 读取内核邻居表（区分 `REACHABLE` / `STALE`，不会复活离线设备），Windows 原生调用 `GetIpNetTable()`。
+- **实时二层嗅探（Linux `root` / `CAP_NET_RAW`，Windows Npcap / WinPcap）**：Linux 通过 `AF_PACKET`、Windows 在检测到 Npcap / WinPcap（运行时动态加载 `wpcap.dll`，零静态依赖）时实时监听 **ARP**（Request / Reply）、**DHCP Discover / Request**（含 Option 12 主机名与 Option 60 厂商标识）、**LLDP (`0x88cc`)** 与 **海康 CSADP (`0x8033`)**，支持剥离双层 **802.1Q / 802.1ad VLAN** 标签，并主动发送海康 CSADP 二层 Inquiry 帧以发现 SADP UDP / ONVIF 关闭或未配置 IP 的海康设备。
+- **无特权与无 Npcap 自动回退**：Linux 普通用户通过 Netlink `RTM_GETNEIGH` 读取内核邻居表（区分 `REACHABLE` / `STALE`，不会复活离线设备）；Windows 未安装 Npcap 时自动回退为原生 `GetIpNetTable()`。
 - **主流安防与网络设备 OUI 离线库**：内置海康（Hikvision / EZVIZ）、大华（Dahua）、宇视（Uniview）、天地伟业（Tiandy）、雄迈（Xiongmai）、TP-Link（含商云/网管交换机与 VIGI）、Axis、Hanwha、Reolink、Bosch、科达、华为、H3C、锐捷、MikroTik、Ubiquiti、Netgear、D-Link、Cisco 等常见 OUI 前缀，支持自定义文件扩展（格式 `AA:BB:CC|Vendor Name`）。
 - **自动 RTSP `554` 校验、交换机 HTTP 指纹与局域网型号反查**：
   - 对未在 UDP 报文中显式上报 `RtspPort` 的已确认摄像机，自动发起极速 TCP `554` `RTSP OPTIONS` 探测并在详情页准确展示 RTSP 端口；
@@ -108,7 +108,7 @@ flowchart LR
     Browser["Web 浏览器 / 外部脚本"] -->|HTTP/1.1 & JSON API| HTTP["内置多线程 HTTP 服务器 (http.c)<br/>Basic Auth / CSRF / 内嵌单文件 UI"]
     HTTP -->|唤醒通道 & 命令队列| Engine["单线程 poll() 发现引擎 (engine.c)<br/>实时进度 / 取消控制"]
     Engine --> UDP["UDP 多播/广播 (netif.c)<br/>ONVIF / Uniview / SADP(v4+v6) / DVRIP / DHIP / Xiongmai"]
-    Engine --> L2["Linux AF_PACKET / Netlink 邻居表<br/>海康 CSADP (0x8033) / Windows GetIpNetTable"]
+    Engine --> L2["Linux AF_PACKET / Netlink 邻居表<br/>海康 CSADP (0x8033) / Windows Npcap 或 GetIpNetTable"]
     Engine --> L3["L3 跨网段探测与临时路由 (l3scan.c / route.c / probe.c)<br/>ARP冲突检测 + 临时IP/路由 + 多线程HTTP/RTSP/PTR"]
     UDP --> Parser["安全 XML / JSON / 二进制解析器 (protocols.c)"]
     L2 --> Parser
@@ -130,14 +130,14 @@ OpenWrt 25.12 起包管理器由 `opkg` 换成 `apk`，包格式也从 `.ipk` �
 
 ```sh
 # OpenWrt 25.12+（apk）：按 /etc/apk/arch 选择同 ISA 的 .apk（aarch64 / armv7 / mipsel / x86_64 / riscv64）
-apk add --allow-untrusted ./ipc-discovery-web_1.4.4_linux-aarch64.apk
+apk add --allow-untrusted ./ipc-discovery-web_1.4.5_linux-aarch64.apk
 
 # 路由器离线或软件源不可达时，跳过 feed 访问（本包零依赖）
 apk add --allow-untrusted --no-network --repositories-file /dev/null \
-  ./ipc-discovery-web_1.4.4_linux-aarch64.apk
+  ./ipc-discovery-web_1.4.5_linux-aarch64.apk
 
 # OpenWrt ≤24.10，或仍使用 opkg 的 Kwrt：
-opkg install ./ipc-discovery-web_1.4.4_linux-aarch64.ipk
+opkg install ./ipc-discovery-web_1.4.5_linux-aarch64.ipk
 
 # 验证安装、服务状态与版本
 apk info -e ipc-discovery-web || opkg list-installed ipc-discovery-web
@@ -145,8 +145,8 @@ apk info -e ipc-discovery-web || opkg list-installed ipc-discovery-web
 ipc-discovery --version
 
 # 升级：指向新版本包重新执行同一条 apk add / opkg install 即可（保留 /etc/config/ipc-discovery-web）
-apk add --allow-untrusted ./ipc-discovery-web_1.4.4_linux-aarch64.apk
-opkg install ./ipc-discovery-web_1.4.4_linux-aarch64.ipk
+apk add --allow-untrusted ./ipc-discovery-web_1.4.5_linux-aarch64.apk
+opkg install ./ipc-discovery-web_1.4.5_linux-aarch64.ipk
 ```
 
 发布包未签名，本地安装需要 `--allow-untrusted`。`.apk` 元数据标记为 `noarch`，可跨同一 ISA 的 OpenWrt 子架构（如 `aarch64_cortex-a53` / `aarch64_generic`）安装；静态二进制本身仍须与路由器 ISA 匹配，按 `cat /etc/apk/arch` 的 ISA 前缀选包即可。
@@ -169,23 +169,25 @@ chmod 0644 /etc/config/ipc-discovery-web
 
 #### Windows（原生单文件 `.exe`，随用随开、零依赖）
 
-下载 `ipc-discovery-web-v1.4.4-windows-x86_64.exe`：
+下载 `ipc-discovery-web-v1.4.5-windows-x86_64.exe`：
 
 ```powershell
 # 直接运行并自动打开浏览器（如需跨网段自动临时路由/辅助 IP，请以管理员身份运行终端）
-.\ipc-discovery-web-v1.4.4-windows-x86_64.exe --open-browser
+.\ipc-discovery-web-v1.4.5-windows-x86_64.exe --open-browser
 
 # 或开启登录认证
-.\ipc-discovery-web-v1.4.4-windows-x86_64.exe --auth admin:StrongPass --open-browser
+.\ipc-discovery-web-v1.4.5-windows-x86_64.exe --auth admin:StrongPass --open-browser
 ```
+
+> 提示：Windows 标准 Winsock 即使在管理员权限下也无法收发自定义二层以太网帧。若本机已安装 **Npcap / WinPcap**（Wireshark、海康 SADP / HiTools 均自带，或从 [npcap.com](https://npcap.com/) 安装），程序会在运行时自动动态加载 `wpcap.dll`（仍保持单文件零静态依赖），直接启用 **海康 CSADP (`0x8033`) 二层发现** 与 **实时 ARP/DHCP/LLDP 嗅探**；未安装时自动回退到 UDP 全协议 + `GetIpNetTable()`。
 
 #### macOS（Apple Silicon `arm64` / Intel `x86_64`，随用随开、免常驻）
 
-按芯片下载 `ipc-discovery-web-v1.4.4-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.4-macos-x86_64.zip`（Intel）解压后：
+按芯片下载 `ipc-discovery-web-v1.4.5-macos-arm64.zip`（M1/M2/M3/M4）或 `ipc-discovery-web-v1.4.5-macos-x86_64.zip`（Intel）解压后：
 
 ```bash
 # 首次运行如遇 macOS 隔离提示，先清除下载隔离属性
-xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.4-macos-arm64
+xattr -dr com.apple.quarantine ./ipc-discovery-web-v1.4.5-macos-arm64
 
 # 随用随开：自动启动并打开默认浏览器，Ctrl+C 即完全退出（不常驻后台）
 ./ipc-discovery-web --open-browser
@@ -209,13 +211,34 @@ sudo setcap cap_net_raw,cap_net_admin=ep /usr/local/bin/ipc-discovery-web
 ipc-discovery-web --open-browser
 ```
 
-#### 服务器 Linux（常驻 `systemd` 服务安装）
+#### 服务器 Linux（常驻 `systemd` 服务安装与升级）
 
 ```sh
-tar -xzf ipc-discovery-web-v1.4.4-linux-x86_64.tar.gz
-cd ipc-discovery-web-v1.4.4-linux-x86_64
+tar -xzf ipc-discovery-web-v1.4.5-linux-x86_64.tar.gz
+cd ipc-discovery-web-v1.4.5-linux-x86_64
 sudo sh ./install.sh
 ```
+
+#### 已安装设备升级（联网 / 离线）
+
+已安装旧版本的设备**无需先卸载**，均会自动保留本地配置（OpenWrt `/etc/config/ipc-discovery-web` 或 Linux `/etc/default/ipc-discovery-web`）并重启服务：
+
+- **OpenWrt 25.12+（`apk`）**：
+  - **联网**：下载新版 `.apk` 后执行 `apk add --allow-untrusted ./ipc-discovery-web_1.4.5_linux-aarch64.apk`（按路由器架构替换 `aarch64`）；
+  - **离线**（`scp` / LuCI 上传到路由器 `/tmp/`）：须跳过远程源访问，执行：
+    ```sh
+    apk add --allow-untrusted --no-network --repositories-file /dev/null \
+      /tmp/ipc-discovery-web_1.4.5_linux-aarch64.apk
+    ```
+- **OpenWrt ≤24.10 / 保留 `opkg` 的 Kwrt（`opkg`）**：
+  - **联网 / 离线**均直接对本地新版 `.ipk` 执行 `opkg install /tmp/ipc-discovery-web_1.4.5_linux-aarch64.ipk`（仅依赖系统自带 `libc`，离线可直接原地升级并自动重启）；
+  - 若此前是手工拷贝或运行 `install.sh` 安装的，首次切回 `.apk` / `.ipk` 前建议先执行 `/etc/init.d/ipc-discovery-web stop`。
+- **Linux 服务器（`systemd`）与无包管理器 OpenWrt**：
+  - **联网**下载或**离线**上传新版 `ipc-discovery-web-v1.4.5-linux-x86_64.tar.gz`（按主机架构选择）并解压，直接执行 `sudo sh ./install.sh` 即可（脚本会自动原子替换二进制、保留已有配置并重启服务）。
+- **Windows / macOS / 桌面 Linux（单文件）**：
+  - 关闭当前运行的旧进程后，直接用新版单文件覆盖替换即可。
+
+升级后可执行 `ipc-discovery --version` 核对版本号。
 
 ### 方式二：本机源码编译与运行（Linux）
 
@@ -265,10 +288,10 @@ sudo ./ipc-discovery-web
 
 ```bash
 # .ipk：OpenWrt ≤24.10 / 保留 opkg 的 Kwrt（零外部工具）
-sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.4 aarch64 dist/ipc-discovery-web_1.4.4_linux-aarch64.ipk
+sh ./scripts/build-ipk.sh ./ipc-discovery-web 1.4.5 aarch64 dist/ipc-discovery-web_1.4.5_linux-aarch64.ipk
 
 # .apk：OpenWrt 25.12+（需要 apk-tools v3 的 `apk mkpkg`，或 Docker 自动使用 alpine:3.23）
-sh ./scripts/build-apk.sh ./ipc-discovery-web 1.4.4 aarch64 dist/ipc-discovery-web_1.4.4_linux-aarch64.apk
+sh ./scripts/build-apk.sh ./ipc-discovery-web 1.4.5 aarch64 dist/ipc-discovery-web_1.4.5_linux-aarch64.apk
 ```
 
 ---

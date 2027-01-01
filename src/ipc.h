@@ -4,7 +4,7 @@
 
 #include "compat.h"
 
-#define IPC_VERSION              "1.4.4-c"
+#define IPC_VERSION              "1.4.5-c"
 #define WS_DISCOVERY_GROUP       "239.255.255.250"
 #define WS_DISCOVERY_PORT        3702
 #define WS_DISCOVERY_SOURCE_PORT 3705
@@ -125,6 +125,7 @@ typedef struct {
     char     mac[18];
     char     kind[16];        /* "ethernet", "bridge", "wifi", "virtual", "wan", "other" */
     char     description[96]; /* optional OS adapter description */
+    char     adapter_guid[64];/* Windows adapter GUID ({...}) for Npcap \Device\NPF_<guid> */
     uint32_t ifindex;
     bool     has_carrier;
 } ipc_iface_t;
@@ -249,6 +250,7 @@ typedef struct {
     ipc_sock_t       tiandy_fd;
     ipc_sock_t       escp_fd;
     ipc_sock_t       layer2_fd;
+    void            *pcap_handle; /* Windows Npcap/WinPcap runtime-loaded L2 handle */
 } ipc_sockset_t;
 
 /* L3 temporary route/IP manager */
@@ -323,6 +325,9 @@ int    ipc_sendto_nb(ipc_sock_t fd, const void *buf, size_t len, const char *ip,
                      const char *label, strvec_t *warnings);
 uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
                         const ipc_iface_t *iface, const ipc_config_t *cfg, strvec_t *warnings);
+bool   ipc_npcap_available(void);
+bool   ipc_l2_send_frame(const ipc_sockset_t *socks, const uint8_t *frame, size_t len);
+int    ipc_pcap_recv_frame(void *pcap_handle, uint8_t *out, size_t out_sz);
 size_t ipc_read_proc_arp(const char *iface_name, const char *local_mac,
                          ipc_device_t **out_list, size_t max_out, uint64_t now_ms);
 size_t ipc_read_kernel_neighbors(const char *iface_name, const char *local_mac,

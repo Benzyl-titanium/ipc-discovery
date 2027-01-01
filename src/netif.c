@@ -222,6 +222,9 @@ size_t ipc_available_interfaces(ipc_iface_t *out, size_t max_out)
         if (!item.name[0] && aa->AdapterName) {
             ipc_strlcpy(item.name, aa->AdapterName, sizeof(item.name));
         }
+        if (aa->AdapterName) {
+            ipc_strlcpy(item.adapter_guid, aa->AdapterName, sizeof(item.adapter_guid));
+        }
         if (aa->Description) {
             WideCharToMultiByte(CP_UTF8, 0, aa->Description, -1,
                                 item.description, (int)sizeof(item.description), NULL, NULL);
@@ -740,6 +743,213 @@ static ipc_sock_t make_sadp6_socket(uint32_t ifidx)
     return fd;
 }
 
+#ifdef _WIN32
+/* Runtime dynamic loader for Npcap / WinPcap (wpcap.dll): zero link-time DLL dependency.
+ * Enables native L2 Hikvision CSADP (0x8033) and real-time ARP/DHCP/LLDP sniffing on Windows
+ * whenever Npcap or WinPcap is installed; falls back cleanly to GetIpNetTable otherwise. */
+typedef struct ipc_pcap_handle ipc_pcap_t;
+
+struct ipc_pcap_pkthdr {
+    struct timeval ts;   /* Winsock2: long tv_sec, long tv_usec (8 bytes on Win32/Win64) */
+    uint32_t       caplen;
+    uint32_t       len;
+};
+
+struct ipc_bpf_program {
+    unsigned int bf_len;
+    void        *bf_insns;
+};
+
+_Static_assert(sizeof(struct timeval) == 8, "Windows struct timeval must be 8 bytes");
+_Static_assert(sizeof(struct ipc_pcap_pkthdr) == 16, "Windows pcap_pkthdr must be 16 bytes");
+
+typedef ipc_pcap_t *(*fn_pcap_open_live)(const char *device, int snaplen, int promisc, int to_ms, char *errbuf);
+typedef void        (*fn_pcap_close)(ipc_pcap_t *p);
+typedef int         (*fn_pcap_datalink)(ipc_pcap_t *p);
+typedef int         (*fn_pcap_setnonblock)(ipc_pcap_t *p, int nonblock, char *errbuf);
+typedef int         (*fn_pcap_setmintocopy)(ipc_pcap_t *p, int size);
+typedef int         (*fn_pcap_next_ex)(ipc_pcap_t *p, struct ipc_pcap_pkthdr **pkt_header, const uint8_t **pkt_data);
+typedef int         (*fn_pcap_sendpacket)(ipc_pcap_t *p, const uint8_t *buf, int size);
+typedef int         (*fn_pcap_compile)(ipc_pcap_t *p, struct ipc_bpf_program *fp, const char *str, int optimize, uint32_t netmask);
+typedef int         (*fn_pcap_setfilter)(ipc_pcap_t *p, struct ipc_bpf_program *fp);
+typedef void        (*fn_pcap_freecode)(struct ipc_bpf_program *fp);
+
+typedef struct {
+    bool                 loaded;
+    bool                 ready;
+    HMODULE              mod;
+    fn_pcap_open_live    open_live;
+    fn_pcap_close        close;
+    fn_pcap_datalink     datalink;
+    fn_pcap_setnonblock  setnonblock;
+    fn_pcap_setmintocopy setmintocopy;
+    fn_pcap_next_ex      next_ex;
+    fn_pcap_sendpacket   sendpacket;
+    fn_pcap_compile      compile;
+    fn_pcap_setfilter    setfilter;
+    fn_pcap_freecode     freecode;
+} win_pcap_api_t;
+
+static win_pcap_api_t g_wpcap;
+static ipc_mutex_t    g_wpcap_lock = IPC_MUTEX_INITIALIZER;
+
+static bool win_pcap_load(void)
+{
+    ipc_mutex_lock(&g_wpcap_lock);
+    if (g_wpcap.loaded) {
+        bool ok = g_wpcap.ready;
+        ipc_mutex_unlock(&g_wpcap_lock);
+        return ok;
+    }
+    g_wpcap.loaded = true;
+
+    char sysdir[MAX_PATH] = "";
+    UINT n = GetSystemDirectoryA(sysdir, sizeof(sysdir));
+    HMODULE mod = NULL;
+    if (n > 0 && n < sizeof(sysdir) - 32) {
+        char dllpath[MAX_PATH];
+        snprintf(dllpath, sizeof(dllpath), "%s\\Npcap\\wpcap.dll", sysdir);
+        mod = LoadLibraryExA(dllpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!mod) {
+            snprintf(dllpath, sizeof(dllpath), "%s\\wpcap.dll", sysdir);
+            mod = LoadLibraryExA(dllpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+    }
+    if (!mod) {
+        ipc_mutex_unlock(&g_wpcap_lock);
+        return false;
+    }
+
+    g_wpcap.mod          = mod;
+    g_wpcap.open_live    = (fn_pcap_open_live)(uintptr_t)GetProcAddress(mod, "pcap_open_live");
+    g_wpcap.close        = (fn_pcap_close)(uintptr_t)GetProcAddress(mod, "pcap_close");
+    g_wpcap.datalink     = (fn_pcap_datalink)(uintptr_t)GetProcAddress(mod, "pcap_datalink");
+    g_wpcap.setnonblock  = (fn_pcap_setnonblock)(uintptr_t)GetProcAddress(mod, "pcap_setnonblock");
+    g_wpcap.setmintocopy = (fn_pcap_setmintocopy)(uintptr_t)GetProcAddress(mod, "pcap_setmintocopy");
+    g_wpcap.next_ex      = (fn_pcap_next_ex)(uintptr_t)GetProcAddress(mod, "pcap_next_ex");
+    g_wpcap.sendpacket   = (fn_pcap_sendpacket)(uintptr_t)GetProcAddress(mod, "pcap_sendpacket");
+    g_wpcap.compile      = (fn_pcap_compile)(uintptr_t)GetProcAddress(mod, "pcap_compile");
+    g_wpcap.setfilter    = (fn_pcap_setfilter)(uintptr_t)GetProcAddress(mod, "pcap_setfilter");
+    g_wpcap.freecode     = (fn_pcap_freecode)(uintptr_t)GetProcAddress(mod, "pcap_freecode");
+
+    if (g_wpcap.open_live && g_wpcap.close && g_wpcap.datalink &&
+        g_wpcap.setnonblock && g_wpcap.next_ex && g_wpcap.sendpacket) {
+        g_wpcap.ready = true;
+    } else {
+        FreeLibrary(mod);
+        g_wpcap.mod = NULL;
+    }
+    bool ok = g_wpcap.ready;
+    ipc_mutex_unlock(&g_wpcap_lock);
+    return ok;
+}
+
+static void *win_pcap_open_iface(const ipc_iface_t *iface, char *err, size_t err_sz)
+{
+    if (err && err_sz > 0) err[0] = '\0';
+    if (!iface || !iface->adapter_guid[0] || !win_pcap_load()) return NULL;
+
+    char devname[128];
+    if (!strncmp(iface->adapter_guid, "\\Device\\NPF_", 12)) {
+        ipc_strlcpy(devname, iface->adapter_guid, sizeof(devname));
+    } else {
+        snprintf(devname, sizeof(devname), "\\Device\\NPF_%s", iface->adapter_guid);
+    }
+
+    char ebuf[256] = "";
+    ipc_pcap_t *h = g_wpcap.open_live(devname, 2048, 1, 10, ebuf);
+    if (!h) {
+        /* Some Wi-Fi/virtual drivers reject promiscuous mode; retry non-promiscuous */
+        h = g_wpcap.open_live(devname, 2048, 0, 10, ebuf);
+    }
+    if (!h) {
+        if (err && err_sz > 0) ipc_strlcpy(err, ebuf[0] ? ebuf : "open failed", err_sz);
+        return NULL;
+    }
+
+    if (g_wpcap.datalink(h) != 1) { /* 1 == DLT_EN10MB (Ethernet) */
+        g_wpcap.close(h);
+        if (err && err_sz > 0) ipc_strlcpy(err, "non-Ethernet datalink", err_sz);
+        return NULL;
+    }
+
+    if (g_wpcap.setmintocopy) (void)g_wpcap.setmintocopy(h, 1);
+
+    if (g_wpcap.setnonblock(h, 1, ebuf) != 0) {
+        g_wpcap.close(h);
+        if (err && err_sz > 0) ipc_strlcpy(err, ebuf[0] ? ebuf : "setnonblock failed", err_sz);
+        return NULL;
+    }
+
+    if (g_wpcap.compile && g_wpcap.setfilter && g_wpcap.freecode) {
+        static const char FILTER_VLAN[] =
+            "(ether proto 0x8033 or arp or ether proto 0x88cc or (udp and src port 68 and dst port 67)) or "
+            "(vlan and (ether proto 0x8033 or arp or ether proto 0x88cc or (udp and src port 68 and dst port 67)))";
+        static const char FILTER_BASIC[] =
+            "ether proto 0x8033 or arp or ether proto 0x88cc or (udp and port 67)";
+        struct ipc_bpf_program fp;
+        memset(&fp, 0, sizeof(fp));
+        if (g_wpcap.compile(h, &fp, FILTER_VLAN, 1, 0xFFFFFFFFU) == 0 ||
+            g_wpcap.compile(h, &fp, FILTER_BASIC, 1, 0xFFFFFFFFU) == 0) {
+            (void)g_wpcap.setfilter(h, &fp);
+            g_wpcap.freecode(&fp);
+        }
+    }
+    return (void *)h;
+}
+
+static void win_pcap_close(void *handle)
+{
+    if (handle && g_wpcap.ready && g_wpcap.close) {
+        g_wpcap.close((ipc_pcap_t *)handle);
+    }
+}
+#endif /* _WIN32 */
+
+bool ipc_npcap_available(void)
+{
+#ifdef _WIN32
+    return win_pcap_load();
+#else
+    return false;
+#endif
+}
+
+bool ipc_l2_send_frame(const ipc_sockset_t *socks, const uint8_t *frame, size_t len)
+{
+    if (!socks || !frame || len < 14) return false;
+#ifdef _WIN32
+    if (socks->pcap_handle && g_wpcap.ready && g_wpcap.sendpacket) {
+        return g_wpcap.sendpacket((ipc_pcap_t *)socks->pcap_handle, frame, (int)len) == 0;
+    }
+    return false;
+#else
+    if (IPC_SOCK_VALID(socks->layer2_fd)) {
+        return ipc_send_nosig(socks->layer2_fd, frame, len) == (ptrdiff_t)len;
+    }
+    return false;
+#endif
+}
+
+int ipc_pcap_recv_frame(void *pcap_handle, uint8_t *out, size_t out_sz)
+{
+#ifdef _WIN32
+    if (!pcap_handle || !out || out_sz == 0 || !g_wpcap.ready || !g_wpcap.next_ex) return 0;
+    struct ipc_pcap_pkthdr *hdr = NULL;
+    const uint8_t *data = NULL;
+    int r = g_wpcap.next_ex((ipc_pcap_t *)pcap_handle, &hdr, &data);
+    if (r == 1 && hdr && data && hdr->caplen > 0) {
+        size_t n = hdr->caplen < out_sz ? (size_t)hdr->caplen : out_sz;
+        memcpy(out, data, n);
+        return (int)n;
+    }
+    return (r == 0) ? 0 : -1;
+#else
+    (void)pcap_handle; (void)out; (void)out_sz;
+    return 0;
+#endif
+}
+
 static ipc_sock_t make_layer2_socket(const char *iface, int *err_no)
 {
 #ifndef __linux__
@@ -908,11 +1118,30 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
         add_sock_entry(socks, l2fd, "layer2", true);
     } else {
 #ifdef _WIN32
-        ipc_warning_once(warnings,
-            "Windows 原生模式：主动协议全部可用，二层邻居已自动读取 Windows 内核 ARP 表 (GetIpNetTable)");
+        char perr[256] = "";
+        if (win_pcap_load()) {
+            socks->pcap_handle = win_pcap_open_iface(iface_out, perr, sizeof(perr));
+            if (!socks->pcap_handle) {
+                if (!ipc_is_root() &&
+                    (ipc_strcasestr(perr, "denied") || ipc_strcasestr(perr, "access") ||
+                     ipc_strcasestr(perr, "privilege") || ipc_strcasestr(perr, "admin"))) {
+                    ipc_warning_once(warnings,
+                        "检测到 Npcap 但打开网卡权限不足（可能开启了仅管理员模式）：请右键以管理员身份运行以启用海康 CSADP 二层发现与实时 ARP/DHCP/LLDP 嗅探，当前二层邻居回退为系统 ARP 表");
+                } else {
+                    char msg[320];
+                    snprintf(msg, sizeof(msg),
+                             "Npcap 打开网卡失败 (%s)：海康 CSADP 二层发现与实时二层嗅探已跳过，当前二层邻居回退为系统 ARP 表 (GetIpNetTable)",
+                             perr[0] ? perr : "未知错误");
+                    ipc_warning_once(warnings, msg);
+                }
+            }
+        } else {
+            ipc_warning_once(warnings,
+                "未检测到 Npcap/WinPcap：UDP 主动协议与系统 ARP 表 (GetIpNetTable) 正常可用；如需在 Windows 上使用海康 CSADP 二层发现 (0x8033) 与实时 ARP/DHCP/LLDP 嗅探，请安装 Npcap（npcap.com，Wireshark / 海康 SADP 工具自带）");
+        }
 #elif defined(__APPLE__)
         ipc_warning_once(warnings,
-            "macOS 原生模式：主动协议全部可用，二层邻居已自动读取系统 ARP 表");
+            "macOS 原生模式：UDP 主动协议全部可用，二层邻居已自动读取系统 ARP 表（海康 CSADP 原始二层发现暂仅支持 Linux / Windows Npcap）");
 #else
         if (l2_err == EPERM || l2_err == EACCES) {
             ipc_warning_once(warnings,
@@ -925,7 +1154,7 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
 #endif
     }
 
-    if (socks->count == 0) {
+    if (socks->count == 0 && !socks->pcap_handle) {
         if (err) ipc_strlcpy(err, "no discovery listener could be opened", err_sz);
         return false;
     }
@@ -935,6 +1164,12 @@ bool ipc_open_sockets(const ipc_config_t *cfg, ipc_iface_t *iface_out,
 void ipc_close_sockets(ipc_sockset_t *socks)
 {
     if (!socks) return;
+#ifdef _WIN32
+    if (socks->pcap_handle) {
+        win_pcap_close(socks->pcap_handle);
+        socks->pcap_handle = NULL;
+    }
+#endif
     for (size_t i = 0; i < socks->count; i++) {
         if (IPC_SOCK_VALID(socks->entries[i].fd)) {
             ipc_close_sock(socks->entries[i].fd);
@@ -945,6 +1180,7 @@ void ipc_close_sockets(ipc_sockset_t *socks)
     socks->onvif_fd = socks->sadp_fd = socks->sadp6_fd = socks->dvrip_fd =
         socks->xiongmai_fd = socks->tiandy_fd = socks->escp_fd = socks->layer2_fd = IPC_INVALID_SOCK;
     socks->dhip_fds[0] = socks->dhip_fds[1] = socks->dhip_fds[2] = IPC_INVALID_SOCK;
+    socks->pcap_handle = NULL;
 }
 
 static size_t format_onvif_probe(char *buf, size_t sz, const char *uuid, bool uniview)
@@ -1140,7 +1376,7 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
         }
     }
     /* Hikvision CSADP: L2 SADP Inquiry (EtherType 0x8033), works without IP/ONVIF/SADP UDP */
-    if (!cfg->no_sadp && IPC_SOCK_VALID(socks->layer2_fd)) {
+    if (!cfg->no_sadp && (IPC_SOCK_VALID(socks->layer2_fd) || socks->pcap_handle != NULL)) {
         struct in_addr a4;
         uint8_t ip4[4] = {0}, ip6[16] = {0}, frame[80];
         if (iface->address[0] && inet_pton(AF_INET, iface->address, &a4) == 1) {
@@ -1150,7 +1386,7 @@ uint64_t ipc_send_round(const ipc_sockset_t *socks, const ipc_probes_t *probes,
         if (csadp_seq == 0) csadp_seq = (uint32_t)ipc_now_ms();
         csadp_seq++;
         size_t flen = ipc_build_hik_csadp_probe(frame, iface->mac, ip4, ip6, csadp_seq);
-        if (flen > 0 && ipc_send_nosig(socks->layer2_fd, frame, flen) == (ptrdiff_t)flen) {
+        if (flen > 0 && ipc_l2_send_frame(socks, frame, flen)) {
             sent++;
         }
     }

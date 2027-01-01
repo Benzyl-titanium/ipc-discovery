@@ -332,17 +332,23 @@
         els.privilegeBadge.textContent = state.npcapAvailable ? '管理员权限 · Npcap' : '管理员完整权限';
         els.privilegeBadge.className = 'status-pill pill-neutral';
         els.privilegeBadge.title = state.npcapAvailable
-          ? '已具备 Windows 管理员权限并加载 Npcap，支持跨网段临时路由/辅助 IP 与实时二层嗅探'
-          : '已具备 Windows 管理员权限，支持跨网段临时路由/辅助 IP（二层邻居使用系统 ARP 表）';
+          ? '已具备 Windows 管理员权限并加载 Npcap，支持跨网段临时路由/辅助 IP、海康 CSADP 二层发现与实时二层嗅探'
+          : '已具备 Windows 管理员权限，支持跨网段临时路由/辅助 IP；安装 Npcap 后可启用海康 CSADP 二层发现与实时二层嗅探';
         els.rootHint.classList.add('hidden');
       } else {
-        els.privilegeBadge.textContent = '普通用户 (临时路由受限)';
+        els.privilegeBadge.textContent = state.npcapAvailable
+          ? '普通用户 · Npcap (路由受限)'
+          : '普通用户 (临时路由受限)';
         els.privilegeBadge.className = 'status-pill pill-warn';
-        els.privilegeBadge.title = '当前为 Windows 普通用户权限，跨网段临时路由/辅助 IP 需要管理员权限';
+        els.privilegeBadge.title = state.npcapAvailable
+          ? '已加载 Npcap（支持海康 CSADP 二层发现与实时二层嗅探）；跨网段临时路由/辅助 IP 需要管理员权限'
+          : '当前为 Windows 普通用户权限，跨网段临时路由/辅助 IP 需要管理员权限；海康 CSADP 二层发现需安装 Npcap';
         els.rootHint.textContent = '';
         els.rootHint.appendChild(el('strong', null, 'Windows 普通用户模式运行中：'));
         els.rootHint.appendChild(document.createTextNode(
-          '主动发现协议（ONVIF / 宇视 / 海康 SADP(UDP) / 大华 DVRIP & DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）与系统 ARP 邻居表均可正常工作；海康 CSADP 二层发现仅支持 Linux root/CAP_NET_RAW；如需使用跨网段自动临时路由与辅助 IP，请使用「管理员模式」启动。'
+          state.npcapAvailable
+            ? 'UDP 主动发现协议、Npcap 实时二层嗅探（含海康 CSADP）与系统 ARP 表均可工作；若 Npcap 启用了仅管理员访问或需使用跨网段自动临时路由与辅助 IP，请使用「管理员模式」启动。'
+            : '主动发现协议（ONVIF / 宇视 / 海康 SADP(UDP) / 大华 DVRIP & DHIP / 雄迈 / 天地伟业 NVSS / 交换机 ESCP）与系统 ARP 邻居表均可正常工作；如需海康 CSADP 二层发现与实时二层嗅探请安装 Npcap（Wireshark/海康 SADP 工具自带）；如需跨网段自动临时路由与辅助 IP 请使用「管理员模式」启动。'
         ));
         els.rootHint.classList.remove('hidden');
       }

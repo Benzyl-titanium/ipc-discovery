@@ -23,14 +23,29 @@ fi
 
 mkdir -p /etc/ipc-discovery
 
+# Atomically replace target executable to avoid ETXTBSY ("Text file busy") during in-place upgrades.
+install_bin() {
+    _src="$1"
+    _dst="$2"
+    _tmp="${_dst}.new.$$"
+    rm -f "$_tmp"
+    cp -f "$_src" "$_tmp" || { rm -f "$_tmp"; return 1; }
+    chmod 0755 "$_tmp" || { rm -f "$_tmp"; return 1; }
+    mv -f "$_tmp" "$_dst" || { rm -f "$_tmp"; return 1; }
+}
+
 if [ -f /etc/openwrt_release ] || [ -x /sbin/procd ]; then
     echo "==> 检测到 OpenWrt / Kwrt (procd) 环境..."
     mkdir -p /usr/sbin /usr/share/ipc-discovery/static /etc/init.d /etc/config
-    cp -f "$BIN_SRC" /usr/sbin/ipc-discovery-web
-    chmod 0755 /usr/sbin/ipc-discovery-web
+    if [ -x /etc/init.d/ipc-discovery-web ]; then
+        /etc/init.d/ipc-discovery-web stop >/dev/null 2>&1 || true
+    fi
+    install_bin "$BIN_SRC" /usr/sbin/ipc-discovery-web
     ln -sf /usr/sbin/ipc-discovery-web /usr/bin/ipc-discovery
-    cp -f "$BASE_DIR/static/"* /usr/share/ipc-discovery/static/
-    chmod 0644 /usr/share/ipc-discovery/static/*
+    if [ -d "$BASE_DIR/static" ]; then
+        cp -f "$BASE_DIR/static/"* /usr/share/ipc-discovery/static/
+        chmod 0644 /usr/share/ipc-discovery/static/*
+    fi
     cp -f "$BASE_DIR/openwrt/ipc-discovery-web.init" /etc/init.d/ipc-discovery-web
     chmod 0755 /etc/init.d/ipc-discovery-web
     if [ ! -f /etc/config/ipc-discovery-web ]; then
@@ -39,7 +54,7 @@ if [ -f /etc/openwrt_release ] || [ -x /sbin/procd ]; then
     fi
     /etc/init.d/ipc-discovery-web enable
     /etc/init.d/ipc-discovery-web restart
-    echo "已安装并启动 OpenWrt 服务: /etc/init.d/ipc-discovery-web"
+    echo "已安装/更新并启动 OpenWrt 服务: /etc/init.d/ipc-discovery-web"
     echo "Web 控制台默认地址: http://<路由器IP>:8080"
     if command -v apk >/dev/null 2>&1; then
         echo "注意：手工安装的文件不会登记到 apk 数据库（不会出现在 apk info 中）；OpenWrt 25.12+ 建议改用 .apk 包安装。"
@@ -47,11 +62,12 @@ if [ -f /etc/openwrt_release ] || [ -x /sbin/procd ]; then
 else
     echo "==> 检测到标准 Linux 环境..."
     mkdir -p /usr/local/bin /usr/local/share/ipc-discovery/static /etc/default
-    cp -f "$BIN_SRC" /usr/local/bin/ipc-discovery-web
-    chmod 0755 /usr/local/bin/ipc-discovery-web
+    install_bin "$BIN_SRC" /usr/local/bin/ipc-discovery-web
     ln -sf /usr/local/bin/ipc-discovery-web /usr/local/bin/ipc-discovery
-    cp -f "$BASE_DIR/static/"* /usr/local/share/ipc-discovery/static/
-    chmod 0644 /usr/local/share/ipc-discovery/static/*
+    if [ -d "$BASE_DIR/static" ]; then
+        cp -f "$BASE_DIR/static/"* /usr/local/share/ipc-discovery/static/
+        chmod 0644 /usr/local/share/ipc-discovery/static/*
+    fi
     if [ ! -f /etc/default/ipc-discovery-web ]; then
         cat > /etc/default/ipc-discovery-web <<'EOF'
 # IP Camera Discovery Web 服务配置 (C 原生版)
@@ -69,8 +85,9 @@ EOF
         cp -f "$BASE_DIR/systemd/ipc-discovery-web.service" /etc/systemd/system/ipc-discovery-web.service
         chmod 0644 /etc/systemd/system/ipc-discovery-web.service
         systemctl daemon-reload
-        systemctl enable --now ipc-discovery-web.service
-        echo "已安装并启动 systemd 服务: ipc-discovery-web.service"
+        systemctl enable ipc-discovery-web.service
+        systemctl restart ipc-discovery-web.service
+        echo "已安装/更新并重启 systemd 服务: ipc-discovery-web.service"
         echo "Web 控制台地址: http://127.0.0.1:8080"
     else
         echo "已安装二进制至 /usr/local/bin/ipc-discovery-web，可直接运行: sudo ipc-discovery-web"
